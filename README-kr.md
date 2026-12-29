@@ -48,13 +48,22 @@ cd Scripter-Web
 cargo build --release
 ```
 
-### 2. 서버 실행
+### 2. 패키징 설치 및 ON/OFF 제어 (권장)
 
 ```bash
-./target/release/scripter
+./install.sh
 ```
 
-기본 주소는 `http://127.0.0.1:3100`입니다. 브라우저에서 해당 주소로 접속해 `라이브 시작하기`를 클릭하면 됩니다.
+설치 후 터미널 또는 메뉴바 앱(`/Applications/ScripterWeb.app`)에서 켜고 끌 수 있습니다.
+
+```bash
+scripter-web on       # 시작 (http://127.0.0.1:3100)
+scripter-web status   # 상태 확인
+scripter-web off      # 종료
+scripter-web logs     # 로그 보기
+```
+
+직접 실행하려면 `./target/release/scripter`를 실행합니다. 기본 주소는 `http://127.0.0.1:3100`이며, 브라우저 또는 RemotePad의 `Scripter` 페이지에서 접속해 `라이브 시작하기`를 클릭하면 됩니다.
 
 ### 3. 환경 변수 (선택)
 

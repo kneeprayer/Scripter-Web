@@ -1,0 +1,128 @@
+#!/bin/bash
+# scripter-web — Scripter Web 서버 켜기/끄기 제어 스크립트
+# 사용법: scripter-web on | off | restart | status | logs | open
+# launchd 로 실행하지만 ~/Library/LaunchAgents 에는 등록하지 않으므로 로그인 시 자동 시작되지 않는다.
+set -uo pipefail
+
+SELF="$HOME/local_llm/scripter-web/scripter-web"
+LOG_DIR="$HOME/local_llm/scripter-web/logs"
+RUN_DIR="$HOME/local_llm/.scripter-web/run"
+INSTALL_ENV="$HOME/local_llm/.scripter-web/install.env"
+SERVER_BIN="$HOME/local_llm/.scripter-web/servers/scripter-web"
+DOMAIN="gui/$(id -u)"
+LABEL="local.scripter.web"
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+SCRIPTER_PORT=3100
+if [[ -f "$INSTALL_ENV" ]]; then
+  # shellcheck disable=SC1090
+  . "$INSTALL_ENV"
+fi
+
+url_of() { echo "http://127.0.0.1:${SCRIPTER_PORT}/health"; }
+loaded() { launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; }
+port_busy() { lsof -nP -iTCP:"${SCRIPTER_PORT}" -sTCP:LISTEN >/dev/null 2>&1; }
+healthy() {
+  [[ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$(url_of)" 2>/dev/null)" == 200 ]]
+}
+
+run_service() {
+  if [[ ! -x "$SERVER_BIN" ]]; then
+    echo "ERROR: 실행 파일이 없습니다: ${SERVER_BIN}" >&2
+    exit 1
+  fi
+  export SCRIPTER_PORT
+  exec "$SERVER_BIN"
+}
+
+write_plist() {
+  cat > "$RUN_DIR/${LABEL}.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>${SELF}</string><string>_run</string>
+  </array>
+  <key>WorkingDirectory</key><string>${RUN_DIR}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+  <key>StandardOutPath</key><string>${LOG_DIR}/scripter-web.log</string>
+  <key>StandardErrorPath</key><string>${LOG_DIR}/scripter-web.log</string>
+</dict></plist>
+EOF
+}
+
+cmd_on() {
+  local i
+  mkdir -p "$RUN_DIR" "$LOG_DIR"
+  if healthy; then
+    echo "  이미 켜짐: Scripter Web (:${SCRIPTER_PORT})"
+    return 0
+  fi
+  if ! loaded; then
+    if port_busy; then
+      echo "  ERROR: 포트 ${SCRIPTER_PORT} 을(를) 다른 프로그램이 쓰고 있어 Scripter Web 을 켜지 못했습니다." >&2
+      return 1
+    fi
+    write_plist
+    if ! launchctl bootstrap "$DOMAIN" "$RUN_DIR/${LABEL}.plist"; then
+      echo "  ERROR: Scripter Web 시작 실패" >&2
+      return 1
+    fi
+    echo "  시작: Scripter Web"
+  fi
+  for ((i = 0; i < 30; i++)); do
+    if healthy; then
+      echo "  정상: Scripter Web (http://127.0.0.1:${SCRIPTER_PORT})"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  ERROR: Scripter Web 응답 없음 → scripter-web logs" >&2
+  return 1
+}
+
+cmd_off() {
+  local i
+  if ! loaded; then
+    echo "  이미 꺼짐: Scripter Web"
+    return 0
+  fi
+  launchctl bootout "${DOMAIN}/${LABEL}" 2>/dev/null
+  for ((i = 0; i < 20; i++)); do
+    if ! loaded && ! port_busy; then
+      echo "  종료: Scripter Web"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  ERROR: Scripter Web 이(가) 20초 안에 종료되지 않았습니다." >&2
+  return 1
+}
+
+cmd_status() {
+  local state
+  if healthy; then
+    if loaded; then state="켜짐"; else state="켜짐 (이 스크립트로 켠 것이 아님)"; fi
+  elif loaded; then
+    state="시작 중이거나 오류 → scripter-web logs"
+  else
+    state="꺼짐"
+  fi
+  printf '  :%-5s Scripter Web — %s\n' "${SCRIPTER_PORT}" "$state"
+}
+
+case "${1:-}" in
+  on|start) cmd_on ;;
+  off|stop) cmd_off ;;
+  restart) cmd_off && cmd_on ;;
+  status) cmd_status ;;
+  open) open "http://127.0.0.1:${SCRIPTER_PORT}" ;;
+  logs) tail -n 80 -f "$LOG_DIR/scripter-web.log" ;;
+  _run) run_service ;;
+  *) echo "사용법: scripter-web on | off | restart | status | logs | open"; exit 2 ;;
+esac

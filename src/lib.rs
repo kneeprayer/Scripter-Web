@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::json;
 
 const API_RATE_WINDOW: Duration = Duration::from_secs(10);
@@ -20,7 +21,7 @@ const API_RATE_MAX_REQUESTS: usize = 40;
 
 static API_RATE_BUCKETS: LazyLock<Mutex<Vec<Instant>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn check_api_guard(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+pub(crate) fn check_host_guard(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     // Reject DNS rebinding attempts via non-loopback Host headers
     if let Some(host) = headers.get(header::HOST) {
         let ok = host.to_str().ok().is_some_and(stt::is_allowed_host);
@@ -28,6 +29,11 @@ fn check_api_guard(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)
             return Err((StatusCode::FORBIDDEN, "Forbidden Host header"));
         }
     }
+    Ok(())
+}
+
+fn check_api_guard(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    check_host_guard(headers)?;
     // Simple sliding-window rate limit for local discovery endpoints
     let now = Instant::now();
     let mut hits = API_RATE_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,6 +66,13 @@ pub fn router() -> Router {
         .route("/api/models", get(list_models))
         .route("/api/stt-models", get(list_stt_models))
         .route("/api/loopback-devices", get(list_loopback_devices_endpoint))
+        .route("/api/stt", post(stt::transcribe_http).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/stt/file", post(stt::transcribe_file).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/live/start", post(stt::live_start))
+        .route("/api/live/{id}/events", get(stt::live_events))
+        .route("/api/live/{id}/config", post(stt::live_config))
+        .route("/api/live/{id}/pcm", post(stt::live_pcm).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route("/api/live/{id}/stop", post(stt::live_stop))
         .route("/api/ws", get(stt::ws))
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
 }

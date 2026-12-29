@@ -976,7 +976,9 @@ name = "scripter-web"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "base64",
  "cpal",
+ "futures-core",
  "objc2",
  "objc2-foundation",
  "serde",

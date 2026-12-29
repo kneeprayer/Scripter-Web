@@ -1,15 +1,24 @@
 //! Dedicated in-process Metal GPU Whisper (`whisper-rs`) + stdio-pipe Parakeet MLX STT for `scripter-web` (ZERO shared HTTP servers).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Json;
+use axum::body::{Body, Bytes};
+use axum::extract::Path;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -122,6 +131,38 @@ struct ParakeetPipe {
 
 static WHISPER_HOLDER: LazyLock<Mutex<Option<WhisperHolder>>> = LazyLock::new(|| Mutex::new(None));
 static PARAKEET_PIPE: LazyLock<Mutex<Option<ParakeetPipe>>> = LazyLock::new(|| Mutex::new(None));
+static LIVE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LIVE_SESSIONS: LazyLock<std::sync::Mutex<HashMap<String, LiveSession>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+struct LiveSession {
+    cmd_tx: tokio::sync::mpsc::Sender<LiveCmd>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<String>>,
+}
+
+enum LiveCmd {
+    Config(LiveConfigReq),
+    Pcm(Vec<u8>),
+    Stop,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct LiveConfigReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    stt_model: Option<String>,
+    #[serde(default)]
+    stt_lang: Option<String>,
+    #[serde(default)]
+    target_lang: Option<String>,
+    #[serde(default)]
+    translate_enabled: Option<bool>,
+    #[serde(default)]
+    audio_source: Option<String>,
+    #[serde(default)]
+    loopback_device: Option<String>,
+}
 
 #[derive(Clone)]
 enum SttBackend {
@@ -214,6 +255,10 @@ pub fn list_stt_models() -> Vec<Value> {
 }
 
 pub async fn shutdown_workers() {
+    {
+        let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.clear();
+    }
     if let Some(mut pipe) = PARAKEET_PIPE.lock().await.take() {
         let _ = pipe._child.kill().await;
     }
@@ -272,6 +317,643 @@ pub fn is_allowed_origin(origin: &str) -> bool {
     };
     let host_port = rest.split('/').next().unwrap_or("");
     is_allowed_host(host_port)
+}
+
+#[derive(Deserialize)]
+pub struct HttpSttRequest {
+    pcm_b64: String,
+    #[serde(default = "default_lang")]
+    language: String,
+    #[serde(default)]
+    stt_model: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default = "default_lang")]
+    target_lang: String,
+    #[serde(default)]
+    translate_enabled: bool,
+}
+
+fn default_lang() -> String {
+    "auto".to_owned()
+}
+
+fn windowed_peak_rms(pcm: &[u8]) -> f32 {
+    let chunk_bytes = (SAMPLE_RATE as usize / 10) * BYTES_PER_SAMPLE;
+    pcm.chunks(chunk_bytes)
+        .map(pcm_rms)
+        .fold(0.0_f32, f32::max)
+}
+
+async fn run_http_stt_pipeline(
+    pcm: &[u8],
+    language: &str,
+    stt_model: &str,
+    llm_model: &str,
+    target_lang: &str,
+    translate_enabled: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    if pcm_duration_ms(pcm.len()) < MIN_UTTERANCE_MS {
+        return Ok(json!({ "text": "", "src": "", "dst": "" }));
+    }
+    let stt_lang = sanitize_lang(language);
+    let backend = ensure_backend(stt_model, &stt_lang)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))))?;
+    let peak_rms = windowed_peak_rms(pcm).max(pcm_rms(pcm));
+    let src = transcribe(&backend, pcm, &stt_lang, peak_rms, 0.004)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    if src.is_empty() {
+        return Ok(json!({ "text": "", "src": "", "dst": "" }));
+    }
+
+    let mut dst = String::new();
+    let mut warn: Option<String> = None;
+    if translate_enabled {
+        let target_clean = sanitize_lang(target_lang);
+        let effective_target = if target_clean == "auto" {
+            resolve_auto_target(&stt_lang, &src)
+        } else {
+            target_clean.as_str()
+        };
+        let chosen_model = if !llm_model.trim().is_empty() {
+            llm_model.trim().to_owned()
+        } else {
+            pick_default_model().await.unwrap_or_default()
+        };
+        if !chosen_model.is_empty() && (stt_lang == "auto" || stt_lang != effective_target) {
+            match translate_text(&src, effective_target, &chosen_model).await {
+                Ok(t) => dst = t,
+                Err(err) => warn = Some(err),
+            }
+        }
+    }
+    let mut out = json!({ "text": src, "src": src, "dst": dst });
+    if let Some(w) = warn {
+        out["warn"] = Value::String(w);
+    }
+    Ok(out)
+}
+
+/// ChatQPT와 동일한 HTTP PCM STT 엔드포인트 (`POST /api/stt`).
+/// 16kHz s16le mono PCM base64를 받아 음성인식 및 선택적 번역을 반환한다.
+pub async fn transcribe_http(
+    headers: HeaderMap,
+    Json(req): Json<HttpSttRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return Err((code, Json(json!({ "error": msg }))));
+    }
+    let pcm = BASE64.decode(&req.pcm_b64).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "잘못된 오디오 데이터입니다." })),
+        )
+    })?;
+    let val = run_http_stt_pipeline(
+        &pcm,
+        &req.language,
+        &req.stt_model,
+        &req.model,
+        &req.target_lang,
+        req.translate_enabled,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+#[derive(Deserialize)]
+pub struct HttpAudioFileRequest {
+    audio_b64: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_lang")]
+    language: String,
+    #[serde(default)]
+    stt_model: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default = "default_lang")]
+    target_lang: String,
+    #[serde(default)]
+    translate_enabled: bool,
+}
+
+/// ChatQPT와 동일한 오디오 파일 STT 엔드포인트 (`POST /api/stt/file`).
+pub async fn transcribe_file(
+    headers: HeaderMap,
+    Json(req): Json<HttpAudioFileRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return Err((code, Json(json!({ "error": msg }))));
+    }
+    let raw = BASE64.decode(&req.audio_b64).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "잘못된 오디오 파일입니다." })),
+        )
+    })?;
+    let ext = std::path::Path::new(&req.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("m4a");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "scripter_web_file_{}_{}.{}",
+        std::process::id(),
+        seq,
+        ext
+    ));
+    {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("임시 파일 생성 실패: {e}") })),
+            )
+        })?;
+        f.write_all(&raw).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("임시 파일 쓰기 실패: {e}") })),
+            )
+        })?;
+    }
+
+    let output = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &tmp_path.to_string_lossy(),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+
+    let output = output.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("ffmpeg 실행 실패: {e}") })),
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("오디오 변환 실패: {}", stderr.lines().last().unwrap_or("unknown")) })),
+        ));
+    }
+
+    let val = run_http_stt_pipeline(
+        &output.stdout,
+        &req.language,
+        &req.stt_model,
+        &req.model,
+        &req.target_lang,
+        req.translate_enabled,
+    )
+    .await?;
+    Ok(Json(val))
+}
+
+struct SseLiveStream {
+    id: String,
+    rx: tokio::sync::mpsc::Receiver<String>,
+}
+
+impl Stream for SseLiveStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(line)) => {
+                let mut frame = String::with_capacity(line.len() + 10);
+                frame.push_str("data: ");
+                frame.push_str(&line);
+                frame.push_str("\n\n");
+                Poll::Ready(Some(Ok(Bytes::from(frame))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for SseLiveStream {
+    fn drop(&mut self) {
+        let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.remove(&self.id);
+    }
+}
+
+/// RemotePad의 격리된 sealed 브리지에서 루프백/혼합 라이브 세션을 시작한다.
+pub async fn live_start(
+    headers: HeaderMap,
+    Json(initial_cfg): Json<LiveConfigReq>,
+) -> impl IntoResponse {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let Some(guard) = WsSessionGuard::try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "활성 세션이 너무 많습니다." })),
+        )
+            .into_response();
+    };
+    let id = format!("s{}-{}", std::process::id(), LIVE_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<LiveCmd>(64);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<String>(64);
+    {
+        let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.insert(
+            id.clone(),
+            LiveSession {
+                cmd_tx: cmd_tx.clone(),
+                event_rx: Some(ev_rx),
+            },
+        );
+    }
+    let id_bg = id.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        run_live_session(id_bg, initial_cfg, cmd_rx, ev_tx).await;
+    });
+    (StatusCode::OK, Json(json!({ "id": id }))).into_response()
+}
+
+pub async fn live_events(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return (code, msg).into_response();
+    }
+    let rx = {
+        let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get_mut(&id).and_then(|s| s.event_rx.take())
+    };
+    let Some(rx) = rx else {
+        return (StatusCode::NOT_FOUND, "세션을 찾을 수 없습니다").into_response();
+    };
+    let stream = SseLiveStream { id, rx };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"))
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub async fn live_config(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(cfg): Json<LiveConfigReq>,
+) -> impl IntoResponse {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let tx = {
+        let sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(&id).map(|s| s.cmd_tx.clone())
+    };
+    let Some(tx) = tx else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "세션을 찾을 수 없습니다" }))).into_response();
+    };
+    let _ = tx.send(LiveCmd::Config(cfg)).await;
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LivePcmReq {
+    pcm_b64: String,
+}
+
+pub async fn live_pcm(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<LivePcmReq>,
+) -> impl IntoResponse {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let Ok(pcm) = BASE64.decode(&req.pcm_b64) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "잘못된 PCM 데이터" }))).into_response();
+    };
+    let tx = {
+        let sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(&id).map(|s| s.cmd_tx.clone())
+    };
+    let Some(tx) = tx else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "세션을 찾을 수 없습니다" }))).into_response();
+    };
+    let _ = tx.try_send(LiveCmd::Pcm(pcm));
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+pub async fn live_stop(headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err((code, msg)) = crate::check_host_guard(&headers) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let tx = {
+        let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.remove(&id).map(|s| s.cmd_tx)
+    };
+    if let Some(tx) = tx {
+        let _ = tx.try_send(LiveCmd::Stop);
+    }
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn emit_pcm_events(
+    bytes: &[u8],
+    vad: &mut VadState,
+    backend: &Option<SttBackend>,
+    cfg: &SessionConfig,
+    ev_tx: &tokio::sync::mpsc::Sender<String>,
+) {
+    let events = vad.push_chunk(bytes, backend.is_some());
+    for ev in events {
+        match ev {
+            VadEvent::Level { rms, speaking } => {
+                let _ = ev_tx.try_send(json!({ "type": "level", "rms": rms, "speaking": speaking }).to_string());
+            }
+            VadEvent::Speaking { speaking, rms } => {
+                let _ = ev_tx.try_send(json!({ "type": "vad", "speaking": speaking, "rms": rms }).to_string());
+            }
+            VadEvent::Emit {
+                pcm,
+                seq,
+                is_final,
+                peak_rms,
+                noise_floor,
+                busy_guard,
+            } => {
+                if let Some(b) = backend.clone() {
+                    spawn_stt_and_translate(
+                        b,
+                        pcm,
+                        cfg.clone(),
+                        seq,
+                        is_final,
+                        peak_rms,
+                        noise_floor,
+                        ev_tx.clone(),
+                        busy_guard,
+                    );
+                } else if let Some(guard) = busy_guard {
+                    guard.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+async fn apply_live_config(
+    req: LiveConfigReq,
+    cfg: &mut SessionConfig,
+    backend: &mut Option<SttBackend>,
+    loopback_cap: &mut Option<LoopbackCapture>,
+    loopback_rx: &mut Option<mpsc::Receiver<Vec<u8>>>,
+    loopback_initialized: &mut bool,
+    latest_browser_mic: &mut VecDeque<Vec<u8>>,
+    ev_tx: &tokio::sync::mpsc::Sender<String>,
+) {
+    if let Some(m) = req.model
+        && !m.trim().is_empty()
+        && m.len() <= MAX_CONFIG_STR_LEN
+    {
+        cfg.model = m;
+    }
+    let mut needs_backend_refresh = false;
+    if let Some(l) = req.stt_lang {
+        let next_lang = sanitize_lang(&l);
+        if next_lang != cfg.stt_lang {
+            cfg.stt_lang = next_lang;
+            needs_backend_refresh = true;
+        }
+    }
+    if let Some(sm) = req.stt_model
+        && !sm.trim().is_empty()
+        && sm.len() <= MAX_CONFIG_STR_LEN
+        && sm != cfg.stt_model
+    {
+        cfg.stt_model = sm;
+        needs_backend_refresh = true;
+    }
+    if needs_backend_refresh {
+        match ensure_backend(&cfg.stt_model, &cfg.stt_lang).await {
+            Ok(handle) => *backend = Some(handle),
+            Err(err) => {
+                let _ = ev_tx.try_send(json!({ "type": "error", "message": err }).to_string());
+            }
+        }
+        if let Some(ref lrx) = *loopback_rx {
+            while lrx.try_recv().is_ok() {}
+        }
+        latest_browser_mic.clear();
+    }
+    if let Some(t) = req.target_lang {
+        cfg.target_lang = sanitize_lang(&t);
+    }
+    if let Some(en) = req.translate_enabled {
+        cfg.translate_enabled = en;
+    }
+
+    let mut needs_lb_sync =
+        !*loopback_initialized && (cfg.audio_source == "loopback" || cfg.audio_source == "both");
+    if let Some(src) = req.audio_source {
+        let next_src = sanitize_audio_source(&src);
+        if next_src != cfg.audio_source {
+            cfg.audio_source = next_src;
+            needs_lb_sync = true;
+        }
+    }
+    if let Some(dev) = req.loopback_device
+        && dev.len() <= MAX_CONFIG_STR_LEN
+    {
+        let next_dev = if dev.trim().is_empty() {
+            "system".to_owned()
+        } else {
+            dev.trim().to_owned()
+        };
+        if next_dev != cfg.loopback_device {
+            cfg.loopback_device = next_dev;
+            needs_lb_sync = true;
+        }
+    }
+
+    if needs_lb_sync {
+        *loopback_initialized = true;
+        if let Some(old) = loopback_cap.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
+        loopback_rx.take();
+        latest_browser_mic.clear();
+        if cfg.audio_source == "loopback" || cfg.audio_source == "both" {
+            let (ltx, lrx) = mpsc::sync_channel(64);
+            let dev_owned = cfg.loopback_device.clone();
+            let started =
+                tokio::task::spawn_blocking(move || LoopbackCapture::start(&dev_owned, ltx)).await;
+            match started {
+                Ok(Ok(cap)) => {
+                    *loopback_cap = Some(cap);
+                    *loopback_rx = Some(lrx);
+                }
+                Ok(Err(err)) => {
+                    let _ = ev_tx.try_send(json!({ "type": "error", "message": err }).to_string());
+                }
+                Err(err) => {
+                    let _ = ev_tx.try_send(
+                        json!({ "type": "error", "message": format!("루프백 시작 오류: {err}") })
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn run_live_session(
+    id: String,
+    initial_cfg: LiveConfigReq,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<LiveCmd>,
+    ev_tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut backend = match ensure_whisper_direct("").await {
+        Ok(b) => Some(b),
+        Err(err) => {
+            let _ = ev_tx.send(json!({ "type": "error", "message": err }).to_string()).await;
+            None
+        }
+    };
+    let mut cfg = SessionConfig {
+        model: pick_default_model().await.unwrap_or_default(),
+        stt_model: "auto".to_owned(),
+        stt_lang: "auto".to_owned(),
+        target_lang: "auto".to_owned(),
+        translate_enabled: true,
+        audio_source: "loopback".to_owned(),
+        loopback_device: "system".to_owned(),
+    };
+    let mut vad = VadState::new();
+    let mut loopback_cap: Option<LoopbackCapture> = None;
+    let mut loopback_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
+    let mut loopback_initialized = false;
+    let mut latest_browser_mic: VecDeque<Vec<u8>> = VecDeque::with_capacity(8);
+    let mut idle_lb_ticks: u32 = 0;
+
+    apply_live_config(
+        initial_cfg,
+        &mut cfg,
+        &mut backend,
+        &mut loopback_cap,
+        &mut loopback_rx,
+        &mut loopback_initialized,
+        &mut latest_browser_mic,
+        &ev_tx,
+    )
+    .await;
+
+    let _ = ev_tx
+        .send(
+            json!({
+                "type": "ready",
+                "stt_ready": backend.is_some(),
+                "model": cfg.model,
+                "stt_model": cfg.stt_model,
+            })
+            .to_string(),
+        )
+        .await;
+
+    let mut lb_tick = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        if ev_tx.is_closed() {
+            break;
+        }
+        tokio::select! {
+            _ = lb_tick.tick() => {
+                let mut drained = Vec::new();
+                if let Some(ref lrx) = loopback_rx {
+                    while let Ok(chunk) = lrx.try_recv() {
+                        drained.push(chunk);
+                    }
+                }
+                if !drained.is_empty() {
+                    idle_lb_ticks = 0;
+                    for lb_chunk in drained {
+                        let effective = if cfg.audio_source == "both"
+                            && let Some(mic_chunk) = latest_browser_mic.pop_front()
+                        {
+                            mix_pcm_chunks(&lb_chunk, &mic_chunk)
+                        } else {
+                            lb_chunk
+                        };
+                        emit_pcm_events(&effective, &mut vad, &backend, &cfg, &ev_tx).await;
+                    }
+                } else if cfg.audio_source == "both" && !latest_browser_mic.is_empty() {
+                    idle_lb_ticks = idle_lb_ticks.saturating_add(1);
+                    if idle_lb_ticks >= 6 {
+                        while let Some(mic_chunk) = latest_browser_mic.pop_front() {
+                            emit_pcm_events(&mic_chunk, &mut vad, &backend, &cfg, &ev_tx).await;
+                        }
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(LiveCmd::Config(req)) => {
+                        apply_live_config(
+                            req,
+                            &mut cfg,
+                            &mut backend,
+                            &mut loopback_cap,
+                            &mut loopback_rx,
+                            &mut loopback_initialized,
+                            &mut latest_browser_mic,
+                            &ev_tx,
+                        ).await;
+                    }
+                    Some(LiveCmd::Pcm(bytes)) => {
+                        for chunk in bytes.chunks(3200) {
+                            if cfg.audio_source == "mic" {
+                                emit_pcm_events(chunk, &mut vad, &backend, &cfg, &ev_tx).await;
+                            } else if cfg.audio_source == "both" {
+                                if loopback_cap.is_some() {
+                                    if latest_browser_mic.len() >= 8 {
+                                        latest_browser_mic.pop_front();
+                                    }
+                                    latest_browser_mic.push_back(chunk.to_vec());
+                                } else {
+                                    emit_pcm_events(chunk, &mut vad, &backend, &cfg, &ev_tx).await;
+                                }
+                            }
+                        }
+                    }
+                    Some(LiveCmd::Stop) | None => break,
+                }
+            }
+        }
+    }
+    if let Some(old) = loopback_cap.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
+    let mut sessions = LIVE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    sessions.remove(&id);
 }
 
 pub async fn ws(headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {

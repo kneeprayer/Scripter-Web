@@ -1,4 +1,6 @@
 const STORAGE_KEY = 'scripter.web.prefs.v2';
+const sealed = window.sealed || null;
+const reach = sealed ? (path, opts) => sealed.ask(path, opts) : (path, opts) => fetch(path, opts);
 
 const LANG_ORDER = ['auto', 'ko', 'ja', 'en'];
 
@@ -353,8 +355,44 @@ function resolveUiLang() {
   return detectSystemUiLang();
 }
 
+const SEALED_I18N_OVERRIDES = {
+  ko: {
+    srcLoopback: '루프백 (기기 입력)',
+    srcBoth: '루프백 + 마이크',
+    srcMic: '마이크만',
+    srcLoopbackLong: '루프백 (iPad/iPhone 연결 오디오 입력)',
+    srcBothLong: '루프백 + 마이크 (iPad/iPhone 입력 혼합)',
+    loopbackHint: 'iPad/iPhone에 연결된 오디오 입력·루프백 장치에서 직접 수음합니다.',
+    lbSystem: '기본 입력 장치 (iPad/iPhone)',
+    defaultMic: '기본 마이크 (iPad/iPhone)',
+  },
+  ja: {
+    srcLoopback: 'ループバック (端末入力)',
+    srcBoth: 'ループバック + マイク',
+    srcMic: 'マイクのみ',
+    srcLoopbackLong: 'ループバック (iPad/iPhone 接続オーディオ入力)',
+    srcBothLong: 'ループバック + マイク (端末入力ミックス)',
+    loopbackHint: 'iPad/iPhone に接続されたオーディオ入力・ループバック機器から直接収音します。',
+    lbSystem: 'デフォルト入力機器 (iPad/iPhone)',
+    defaultMic: 'デフォルトマイク (iPad/iPhone)',
+  },
+  en: {
+    srcLoopback: 'Loopback (Device Input)',
+    srcBoth: 'Loopback + Mic',
+    srcMic: 'Mic Only',
+    srcLoopbackLong: 'Loopback (iPad/iPhone Audio Input)',
+    srcBothLong: 'Loopback + Mic (Mixed Device Input)',
+    loopbackHint: 'Captures directly from audio input / loopback devices connected to your iPad/iPhone.',
+    lbSystem: 'Default Input Device (iPad/iPhone)',
+    defaultMic: 'Default Microphone (iPad/iPhone)',
+  },
+};
+
 function t(key) {
   const lang = resolveUiLang();
+  if (sealed && SEALED_I18N_OVERRIDES[lang] && SEALED_I18N_OVERRIDES[lang][key]) {
+    return SEALED_I18N_OVERRIDES[lang][key];
+  }
   return (I18N[lang] && I18N[lang][key]) || I18N.ko[key] || key;
 }
 
@@ -406,8 +444,8 @@ const POSITION_PRESETS = {
 
 const DEFAULT_PREFS = {
   uiLang: 'system',
-  audioSource: 'loopback',
-  loopbackDevice: 'system',
+  audioSource: sealed ? 'mic' : 'loopback',
+  loopbackDevice: sealed ? '' : 'system',
   sttLang: 'auto',
   targetLang: 'auto',
   translateEnabled: true,
@@ -474,7 +512,12 @@ function loadPrefs() {
     return {
       uiLang: ['system', 'ko', 'ja', 'en'].includes(safeRaw.uiLang) ? safeRaw.uiLang : DEFAULT_PREFS.uiLang,
       audioSource: ['loopback', 'both', 'mic'].includes(safeRaw.audioSource) ? safeRaw.audioSource : DEFAULT_PREFS.audioSource,
-      loopbackDevice: typeof safeRaw.loopbackDevice === 'string' && safeRaw.loopbackDevice.length <= 256 ? safeRaw.loopbackDevice : DEFAULT_PREFS.loopbackDevice,
+      loopbackDevice:
+        typeof safeRaw.loopbackDevice === 'string'
+        && safeRaw.loopbackDevice.length <= 256
+        && !(sealed && (safeRaw.loopbackDevice === 'system' || safeRaw.loopbackDevice.startsWith('output:') || safeRaw.loopbackDevice.startsWith('input:')))
+          ? safeRaw.loopbackDevice
+          : DEFAULT_PREFS.loopbackDevice,
       sttLang: LANG_ORDER.includes(safeRaw.sttLang) ? safeRaw.sttLang : DEFAULT_PREFS.sttLang,
       targetLang: LANG_ORDER.includes(safeRaw.targetLang) ? safeRaw.targetLang : DEFAULT_PREFS.targetLang,
       translateEnabled: typeof safeRaw.translateEnabled === 'boolean' ? safeRaw.translateEnabled : DEFAULT_PREFS.translateEnabled,
@@ -589,6 +632,12 @@ let availableLoopbackDevices = [];
 let availableLlmModels = [];
 let availableMics = [];
 let ws = null;
+let sealedLiveId = null;
+let sealedAbort = null;
+let sealedPcmTimer = 0;
+let sealedPcmQueue = [];
+let sealedSeq = 0;
+let sealedFullscreen = false;
 let audioCtx = null;
 let mediaStream = null;
 let workletNode = null;
@@ -725,6 +774,7 @@ function applyThemeAndControls() {
 
   applyBoxRect('src', srcBox);
   applyBoxRect('dst', dstBox);
+  syncHudSelectButtons();
   renderSubtitles();
 }
 
@@ -949,18 +999,30 @@ function renderSttModelOptions() {
     : `${t('sttManualHint')}: ${resolved || sttModelSelect.value}`;
 }
 
+function currentConfigPayload() {
+  return {
+    model: modelSelect.value || prefs.model,
+    stt_model: activeSttModel(),
+    stt_lang: prefs.sttLang,
+    target_lang: prefs.targetLang,
+    translate_enabled: Boolean(prefs.translateEnabled),
+    audio_source: prefs.audioSource || 'loopback',
+    loopback_device: prefs.loopbackDevice || 'system',
+  };
+}
+
 function pushConfig() {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({
       type: 'config',
-      model: modelSelect.value || prefs.model,
-      stt_model: activeSttModel(),
-      stt_lang: prefs.sttLang,
-      target_lang: prefs.targetLang,
-      translate_enabled: Boolean(prefs.translateEnabled),
-      audio_source: prefs.audioSource || 'loopback',
-      loopback_device: prefs.loopbackDevice || 'system',
+      ...currentConfigPayload(),
     }));
+  } else if (sealed && sealedLiveId) {
+    reach(`/api/live/${sealedLiveId}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(currentConfigPayload()),
+    }).catch(() => {});
   }
 }
 
@@ -1117,6 +1179,7 @@ setupBoxInteraction('dst', dstBox);
 let hudHideTimer = 0;
 
 function isFullscreen() {
+  if (sealed) return sealedFullscreen;
   return Boolean(
     document.fullscreenElement ||
     document.webkitFullscreenElement ||
@@ -1126,12 +1189,24 @@ function isFullscreen() {
 
 function scheduleHudHide() {
   clearTimeout(hudHideTimer);
-  if (!isFullscreen() || editingLayout || !settingsDrawer.hidden) {
+  if (
+    !isFullscreen() ||
+    editingLayout ||
+    !settingsDrawer.hidden ||
+    Boolean(activeHudMenu) ||
+    (document.activeElement && hud.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')
+  ) {
     hud.classList.remove('hud-hidden');
     return;
   }
   hudHideTimer = setTimeout(() => {
-    if (isFullscreen() && !editingLayout && settingsDrawer.hidden) {
+    if (
+      isFullscreen() &&
+      !editingLayout &&
+      settingsDrawer.hidden &&
+      !activeHudMenu &&
+      !(document.activeElement && hud.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')
+    ) {
       hud.classList.add('hud-hidden');
     }
   }, 1800);
@@ -1144,10 +1219,18 @@ function showHud(autoHide = true) {
 }
 
 function updateFullscreenButton() {
-  const fs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  const fs = isFullscreen();
   fullscreenBtn.textContent = fs ? t('exitFullscreen') : t('fullscreen');
   if (fs) scheduleHudHide();
   else showHud(false);
+}
+
+if (sealed && typeof sealed.onFullscreenChange === 'function') {
+  sealed.onFullscreenChange((full) => {
+    sealedFullscreen = Boolean(full);
+    updateFullscreenButton();
+    renderSubtitles();
+  });
 }
 
 document.addEventListener('fullscreenchange', updateFullscreenButton);
@@ -1177,7 +1260,63 @@ const revealOnTouch = (e) => {
 hudHotspot.addEventListener('touchstart', () => showHud(true), { passive: true });
 document.addEventListener('touchstart', revealOnTouch, { passive: true });
 
-fullscreenBtn.addEventListener('click', () => {
+// 두 손가락 터치로 전체화면 진입 / 종료 토글
+let twoFingerTap = null;
+document.addEventListener('touchstart', (e) => {
+  if (!settingsDrawer.hidden || editingLayout || activeHudMenu) {
+    twoFingerTap = null;
+    return;
+  }
+  if (e.touches.length === 2) {
+    const a = e.touches[0];
+    const b = e.touches[1];
+    twoFingerTap = {
+      at: Date.now(),
+      ax: a.clientX,
+      ay: a.clientY,
+      bx: b.clientX,
+      by: b.clientY,
+      moved: false,
+    };
+  } else if (e.touches.length > 2) {
+    twoFingerTap = null;
+  }
+}, { passive: true });
+
+document.addEventListener('touchmove', (e) => {
+  if (!twoFingerTap) return;
+  if (e.touches.length === 2) {
+    const a = e.touches[0];
+    const b = e.touches[1];
+    if (
+      Math.hypot(a.clientX - twoFingerTap.ax, a.clientY - twoFingerTap.ay) > 28 ||
+      Math.hypot(b.clientX - twoFingerTap.bx, b.clientY - twoFingerTap.by) > 28
+    ) {
+      twoFingerTap.moved = true;
+    }
+  }
+}, { passive: true });
+
+document.addEventListener('touchend', (e) => {
+  if (!twoFingerTap) return;
+  if (e.touches.length === 0) {
+    const ok = !twoFingerTap.moved && Date.now() - twoFingerTap.at < 450;
+    twoFingerTap = null;
+    if (ok) {
+      toggleFullscreenMode();
+    }
+  }
+}, { passive: true });
+
+document.addEventListener('touchcancel', () => {
+  twoFingerTap = null;
+}, { passive: true });
+
+function toggleFullscreenMode() {
+  if (sealed && typeof sealed.setFullscreen === 'function') {
+    sealed.setFullscreen(!sealedFullscreen);
+    return;
+  }
   const docEl = document.documentElement;
   if (document.fullscreenElement || document.webkitFullscreenElement) {
     (document.exitFullscreen || document.webkitExitFullscreen).call(document);
@@ -1186,10 +1325,117 @@ fullscreenBtn.addEventListener('click', () => {
   } else if (docEl.webkitRequestFullscreen) {
     docEl.webkitRequestFullscreen();
   }
+}
+
+fullscreenBtn.addEventListener('click', toggleFullscreenMode);
+
+// iPadOS Safari 샌드박스 iframe에서도 풀다운 메뉴가 확실히 열리도록 HUD select를 커스텀 팝오버로 보강한다
+const hudSelectMap = new Map();
+let activeHudMenu = null;
+
+function closeHudSelectMenu() {
+  if (activeHudMenu) {
+    activeHudMenu.remove();
+    activeHudMenu = null;
+    scheduleHudHide();
+  }
+}
+
+function syncHudSelectButtons() {
+  hudSelectMap.forEach((btn, sel) => {
+    const opt = sel.options[sel.selectedIndex];
+    btn.textContent = opt ? opt.textContent : '';
+    btn.classList.toggle('is-dimmed', Boolean(sel.disabled));
+  });
+}
+
+function enhanceHudSelect(sel, onPickBeforeChange) {
+  if (!sel || !sealed) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'hud-select-btn';
+  btn.setAttribute('aria-haspopup', 'listbox');
+  sel.hidden = true;
+  sel.insertAdjacentElement('afterend', btn);
+  hudSelectMap.set(sel, btn);
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const wasThis = activeHudMenu && activeHudMenu.dataset.forId === sel.id;
+    closeHudSelectMenu();
+    if (wasThis) return;
+
+    const menu = document.createElement('div');
+    menu.className = 'hud-select-menu';
+    menu.dataset.forId = sel.id;
+    menu.setAttribute('role', 'listbox');
+
+    for (const opt of sel.options) {
+      if (opt.disabled) continue;
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'hud-select-item' + (opt.value === sel.value ? ' active' : '');
+      item.textContent = opt.textContent;
+      item.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (onPickBeforeChange) onPickBeforeChange();
+        sel.value = opt.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        syncHudSelectButtons();
+        closeHudSelectMenu();
+      });
+      menu.appendChild(item);
+    }
+
+    document.body.appendChild(menu);
+    const rect = btn.getBoundingClientRect();
+    const mw = menu.offsetWidth || 180;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - mw - 8));
+    const top = Math.min(rect.bottom + 6, window.innerHeight - Math.min(menu.offsetHeight || 200, 260) - 8);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${Math.max(8, top)}px`;
+    activeHudMenu = menu;
+    showHud(false);
+  });
+}
+
+document.addEventListener('click', (e) => {
+  if (activeHudMenu && !activeHudMenu.contains(e.target)) {
+    closeHudSelectMenu();
+  }
+});
+
+enhanceHudSelect(audioSourceEl);
+enhanceHudSelect(sttLangEl);
+enhanceHudSelect(targetLangEl, () => {
+  if (!prefs.translateEnabled) {
+    prefs.translateEnabled = true;
+    translateToggleEl.checked = true;
+    targetLangEl.disabled = false;
+  }
 });
 
 function renderLoopbackOptions() {
   loopbackSelect.innerHTML = '';
+  if (sealed) {
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = t('lbSystem');
+    loopbackSelect.appendChild(defOpt);
+    for (let i = 0; i < availableLoopbackDevices.length; i++) {
+      const d = availableLoopbackDevices[i];
+      if (!d.id) continue;
+      const opt = document.createElement('option');
+      opt.value = d.id;
+      opt.textContent = d.label || `${t('micFallbackPrefix')} ${i + 1}`;
+      loopbackSelect.appendChild(opt);
+    }
+    const desired = prefs.loopbackDevice === 'system' ? '' : (prefs.loopbackDevice || '');
+    loopbackSelect.value = desired && [...loopbackSelect.options].some((o) => o.value === desired)
+      ? desired
+      : '';
+    return;
+  }
   if (!availableLoopbackDevices.length) {
     const opt = document.createElement('option');
     opt.value = 'system';
@@ -1209,10 +1455,31 @@ function renderLoopbackOptions() {
     : 'system';
 }
 
+function applySealedAudioInputs(devices) {
+  const list = Array.isArray(devices) ? devices : [];
+  availableLoopbackDevices = list;
+  availableMics = list;
+  renderLoopbackOptions();
+  renderMicOptions();
+}
+
+if (sealed && typeof sealed.onAudioInputs === 'function') {
+  sealed.onAudioInputs(applySealedAudioInputs);
+}
+
 // Devices & Models
 async function loadLoopbackDevices() {
+  if (sealed && typeof sealed.listAudioInputs === 'function') {
+    try {
+      const devices = await sealed.listAudioInputs();
+      applySealedAudioInputs(devices);
+    } catch {
+      applySealedAudioInputs([]);
+    }
+    return;
+  }
   try {
-    const res = await fetch('/api/loopback-devices');
+    const res = await reach('/api/loopback-devices');
     const data = await res.json();
     availableLoopbackDevices = data.devices || [];
     renderLoopbackOptions();
@@ -1240,6 +1507,15 @@ function renderMicOptions(selectedId) {
 }
 
 async function loadMics(selectedId) {
+  if (sealed && typeof sealed.listAudioInputs === 'function') {
+    try {
+      const devices = await sealed.listAudioInputs();
+      applySealedAudioInputs(devices);
+    } catch {
+      renderMicOptions(selectedId);
+    }
+    return;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
     renderMicOptions(selectedId);
     return;
@@ -1257,7 +1533,7 @@ async function loadMics(selectedId) {
 
 async function loadSttModels() {
   try {
-    const res = await fetch('/api/stt-models');
+    const res = await reach('/api/stt-models');
     const data = await res.json();
     const raw = data.models || [];
     availableSttModels = raw.map((item) =>
@@ -1293,7 +1569,7 @@ function renderLlmModelOptions() {
 
 async function loadModels() {
   try {
-    const res = await fetch('/api/models');
+    const res = await reach('/api/models');
     const data = await res.json();
     availableLlmModels = data.models || [];
     renderLlmModelOptions();
@@ -1433,15 +1709,224 @@ async function attachBrowserMic(gen) {
   }
 }
 
+function int16ToBase64(int16Arr) {
+  const bytes = new Uint8Array(int16Arr.buffer, int16Arr.byteOffset, int16Arr.byteLength);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function handleServerEvent(data, gen) {
+  if (gen !== sessionGen) return;
+  if (data.type === 'ready') {
+    if (data.model && [...modelSelect.options].some((o) => o.value === data.model)) {
+      if (!modelSelect.value) modelSelect.value = data.model;
+    }
+    if (data.stt_model && [...sttModelSelect.options].some((o) => o.value === data.stt_model)) {
+      if (!sttModelSelect.value) sttModelSelect.value = data.stt_model;
+    }
+    statusDot.className = 'listening';
+    statusText.textContent = data.stt_ready
+      ? `${getSourceLabel(prefs.audioSource)} ${t('liveActive')}`
+      : t('sttNotReady');
+  } else if (data.type === 'level') {
+    if (!analyser && levelFill) {
+      const pct = Math.min(100, Math.round((data.rms || 0) * 1400));
+      levelFill.style.width = `${pct}%`;
+    }
+  } else if (data.type === 'vad') {
+    statusDot.className = data.speaking ? 'speaking' : 'listening';
+    statusText.textContent = data.speaking ? t('detecting') : t('liveIdle');
+  } else if (data.type === 'subtitle') {
+    if (data.seq <= clearedBeforeSeq) return;
+    if (data.is_final) {
+      let item = finalItems.find((it) => it.gen === gen && it.seq === data.seq);
+      if (!item) {
+        item = { gen, seq: data.seq, src: data.src || '', dst: '' };
+        finalItems.push(item);
+        if (finalItems.length > MAX_FINAL_ITEMS) {
+          finalItems.shift();
+        }
+      } else if (data.src) {
+        item.src = data.src;
+      }
+      if (!data.dst_pending && prefs.translateEnabled && data.dst) {
+        item.dst = data.dst;
+      }
+      if (data.seq >= activeSeq) {
+        activeSeq = data.seq;
+        liveSrc = '';
+        liveDst = '';
+      }
+      renderSubtitles();
+    } else if (data.seq >= activeSeq) {
+      activeSeq = data.seq;
+      if (data.src) liveSrc = data.src;
+      if (prefs.translateEnabled && data.dst !== null && data.dst !== undefined) {
+        liveDst = data.dst;
+      }
+      renderSubtitles();
+    }
+  } else if (data.type === 'error' || data.type === 'warn') {
+    const msg = data.message || t('errGeneric');
+    statusText.textContent = msg;
+    showToast(msg);
+  }
+}
+
+// ChatQPT와 동일한 클라이언트 VAD + POST /api/stt 업로드 방식 (sealed 마이크 전용 모드)
+function createSealedVadUploader(gen) {
+  const targetRate = 16000;
+  let inSpeech = false;
+  let lastVoiceAt = performance.now();
+  const preRoll = [];
+  let uttChunks = [];
+  let uttSamples = 0;
+
+  const flushUtterance = async () => {
+    if (gen !== sessionGen) return;
+    if (uttSamples < targetRate * 0.35) {
+      uttChunks = [];
+      uttSamples = 0;
+      return;
+    }
+    const merged = new Int16Array(uttSamples);
+    let offset = 0;
+    for (const c of uttChunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    uttChunks = [];
+    uttSamples = 0;
+    statusDot.className = 'listening';
+    statusText.textContent = t('liveActive');
+    try {
+      const cfg = currentConfigPayload();
+      const res = await reach('/api/stt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pcm_b64: int16ToBase64(merged),
+          language: cfg.stt_lang,
+          stt_model: cfg.stt_model,
+          model: cfg.model,
+          target_lang: cfg.target_lang,
+          translate_enabled: cfg.translate_enabled,
+        }),
+      });
+      const data = await res.json();
+      if (gen !== sessionGen) return;
+      if (!res.ok) {
+        const msg = (data && data.error) || t('errGeneric');
+        statusText.textContent = msg;
+        showToast(msg);
+        return;
+      }
+      const src = (data && (data.src || data.text)) || '';
+      const dst = (data && data.dst) || '';
+      if (src) {
+        sealedSeq += 1;
+        handleServerEvent({
+          type: 'subtitle',
+          seq: sealedSeq,
+          is_final: true,
+          src,
+          dst,
+          dst_pending: false,
+        }, gen);
+      }
+      if (data && data.warn) showToast(data.warn);
+      statusText.textContent = t('liveIdle');
+    } catch (err) {
+      if (gen !== sessionGen) return;
+      const msg = (err && err.message) || t('errGeneric');
+      statusText.textContent = msg;
+      showToast(msg);
+    }
+  };
+
+  return (int16Chunk, rms) => {
+    if (!running || gen !== sessionGen) return;
+    if (levelFill) {
+      const pct = Math.min(100, Math.round((rms || 0) * 1400));
+      levelFill.style.width = `${pct}%`;
+    }
+    const nowMs = performance.now();
+    if (rms >= 0.012) {
+      if (!inSpeech) {
+        inSpeech = true;
+        statusDot.className = 'speaking';
+        statusText.textContent = t('detecting');
+        for (const prev of preRoll) {
+          uttChunks.push(prev);
+          uttSamples += prev.length;
+        }
+        preRoll.length = 0;
+      }
+      lastVoiceAt = nowMs;
+      uttChunks.push(int16Chunk);
+      uttSamples += int16Chunk.length;
+    } else if (inSpeech) {
+      uttChunks.push(int16Chunk);
+      uttSamples += int16Chunk.length;
+      if (nowMs - lastVoiceAt >= 700 || uttSamples >= targetRate * 25) {
+        inSpeech = false;
+        statusDot.className = 'listening';
+        flushUtterance();
+      }
+    } else {
+      preRoll.push(int16Chunk);
+      if (preRoll.length > 3) preRoll.shift();
+    }
+  };
+}
+
+async function startSealed(gen) {
+  const srcMode = prefs.audioSource || 'mic';
+  if (typeof sealed.micStart !== 'function') {
+    throw new Error(t('errGeneric'));
+  }
+
+  // iPad/iPhone 클라이언트 오디오 입력 전용: ChatQPT와 완전히 동일한 sealed.micStart + VAD + POST /api/stt 방식
+  const lbId = loopbackSelect.value || (prefs.loopbackDevice === 'system' ? '' : (prefs.loopbackDevice || ''));
+  const micId = micSelect.value || prefs.micId || '';
+  const micOpts = srcMode === 'loopback'
+    ? { deviceId: lbId, raw: true }
+    : srcMode === 'both'
+      ? { deviceId: lbId || micId, extraDeviceId: micId && micId !== lbId ? micId : '', raw: false }
+      : { deviceId: micId, raw: false };
+
+  starting = false;
+  running = true;
+  statusDot.className = 'listening';
+  statusText.textContent = `${getSourceLabel(srcMode)} ${t('liveActive')}`;
+  micBtn.textContent = t('liveStop');
+  micBtn.classList.add('active');
+  const pushChunk = createSealedVadUploader(gen);
+  sealed.micStart(pushChunk, (msg) => {
+    if (gen !== sessionGen) return;
+    stop({ preserveStatus: true });
+    statusText.textContent = msg || t('errGeneric');
+    showToast(msg || t('errGeneric'));
+  }, micOpts);
+}
+
 async function start() {
   if (starting || running) return;
   starting = true;
   const gen = ++sessionGen;
   activeSeq = 0;
   clearedBeforeSeq = 0;
+  sealedSeq = 0;
 
   try {
     statusText.textContent = t('connecting');
+    if (sealed) {
+      await startSealed(gen);
+      return;
+    }
     const srcMode = prefs.audioSource || 'loopback';
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1462,60 +1947,7 @@ async function start() {
       } catch {
         return;
       }
-      if (data.type === 'ready') {
-        if (data.model && [...modelSelect.options].some((o) => o.value === data.model)) {
-          if (!modelSelect.value) modelSelect.value = data.model;
-        }
-        if (data.stt_model && [...sttModelSelect.options].some((o) => o.value === data.stt_model)) {
-          if (!sttModelSelect.value) sttModelSelect.value = data.stt_model;
-        }
-        statusDot.className = 'listening';
-        statusText.textContent = data.stt_ready
-          ? `${getSourceLabel(prefs.audioSource)} ${t('liveActive')}`
-          : t('sttNotReady');
-      } else if (data.type === 'level') {
-        if (!analyser && levelFill) {
-          const pct = Math.min(100, Math.round((data.rms || 0) * 1400));
-          levelFill.style.width = `${pct}%`;
-        }
-      } else if (data.type === 'vad') {
-        statusDot.className = data.speaking ? 'speaking' : 'listening';
-        statusText.textContent = data.speaking ? t('detecting') : t('liveIdle');
-      } else if (data.type === 'subtitle') {
-        if (data.seq <= clearedBeforeSeq) return;
-        if (data.is_final) {
-          let item = finalItems.find((it) => it.gen === gen && it.seq === data.seq);
-          if (!item) {
-            item = { gen, seq: data.seq, src: data.src || '', dst: '' };
-            finalItems.push(item);
-            if (finalItems.length > MAX_FINAL_ITEMS) {
-              finalItems.shift();
-            }
-          } else if (data.src) {
-            item.src = data.src;
-          }
-          if (!data.dst_pending && prefs.translateEnabled && data.dst) {
-            item.dst = data.dst;
-          }
-          if (data.seq >= activeSeq) {
-            activeSeq = data.seq;
-            liveSrc = '';
-            liveDst = '';
-          }
-          renderSubtitles();
-        } else if (data.seq >= activeSeq) {
-          activeSeq = data.seq;
-          if (data.src) liveSrc = data.src;
-          if (prefs.translateEnabled && data.dst !== null && data.dst !== undefined) {
-            liveDst = data.dst;
-          }
-          renderSubtitles();
-        }
-      } else if (data.type === 'error' || data.type === 'warn') {
-        const msg = data.message || t('errGeneric');
-        statusText.textContent = msg;
-        showToast(msg);
-      }
+      handleServerEvent(data, gen);
     };
 
     socket.onclose = () => {
@@ -1569,6 +2001,23 @@ function stop(opts = {}) {
   }
   if (levelFill) levelFill.style.width = '0%';
 
+  if (sealed && typeof sealed.micStop === 'function') {
+    sealed.micStop();
+  }
+  if (sealedPcmTimer) {
+    clearInterval(sealedPcmTimer);
+    sealedPcmTimer = 0;
+  }
+  sealedPcmQueue = [];
+  if (sealedAbort) {
+    sealedAbort.abort();
+    sealedAbort = null;
+  }
+  if (sealedLiveId) {
+    const oldId = sealedLiveId;
+    sealedLiveId = null;
+    reach(`/api/live/${oldId}/stop`, { method: 'POST' }).catch(() => {});
+  }
   if (workletNode) {
     workletNode.disconnect();
     workletNode.onaudioprocess = null;
@@ -1599,6 +2048,7 @@ function setAudioSource(mode) {
   audioSourceEl.value = prefs.audioSource;
   audioSourceOpt.value = prefs.audioSource;
   savePrefs();
+  syncHudSelectButtons();
   showToast(`${t('toastSource')}: ${getSourceLabel(prefs.audioSource)}`);
   if (running) {
     stop();
@@ -1642,9 +2092,14 @@ audioSourceEl.addEventListener('change', () => setAudioSource(audioSourceEl.valu
 audioSourceOpt.addEventListener('change', () => setAudioSource(audioSourceOpt.value));
 
 loopbackSelect.addEventListener('change', () => {
-  prefs.loopbackDevice = loopbackSelect.value || 'system';
+  prefs.loopbackDevice = loopbackSelect.value || (sealed ? '' : 'system');
   savePrefs();
-  pushConfig();
+  if (sealed && running && (prefs.audioSource === 'loopback' || prefs.audioSource === 'both')) {
+    stop();
+    start();
+  } else {
+    pushConfig();
+  }
   const label = loopbackSelect.options[loopbackSelect.selectedIndex]?.textContent || prefs.loopbackDevice;
   showToast(`${t('toastLoopback')}: ${label}`);
 });
@@ -1652,6 +2107,7 @@ loopbackSelect.addEventListener('change', () => {
 sttLangEl.addEventListener('change', () => {
   prefs.sttLang = sttLangEl.value;
   savePrefs();
+  syncHudSelectButtons();
   renderSttModelOptions();
   pushConfig();
 });
@@ -1662,8 +2118,15 @@ translateToggleEl.addEventListener('change', () => {
 
 targetLangEl.addEventListener('change', () => {
   prefs.targetLang = targetLangEl.value;
+  if (!prefs.translateEnabled) {
+    prefs.translateEnabled = true;
+    translateToggleEl.checked = true;
+    targetLangEl.disabled = false;
+  }
   savePrefs();
+  syncHudSelectButtons();
   pushConfig();
+  showToast(`${t('toastTarget')}: ${getTargetLabel(prefs.targetLang)}`);
 });
 
 micSelect.addEventListener('change', () => selectMic(micSelect.value));
@@ -1681,7 +2144,13 @@ modelSelect.addEventListener('change', () => {
   pushConfig();
 });
 
-settingsBtn.addEventListener('click', () => setSettingsOpen(settingsDrawer.hidden));
+settingsBtn.addEventListener('click', () => {
+  const opening = settingsDrawer.hidden;
+  setSettingsOpen(opening);
+  if (opening && sealed && typeof sealed.listAudioInputs === 'function') {
+    loadLoopbackDevices();
+  }
+});
 closeSettingsBtn.addEventListener('click', () => setSettingsOpen(false));
 
 editLayoutBtn.addEventListener('click', () => setEditMode(!editingLayout));

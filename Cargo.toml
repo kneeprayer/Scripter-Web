@@ -15,7 +15,9 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.22"
 cpal = "0.15"
+futures-core = "0.3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",

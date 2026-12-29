@@ -1,0 +1,31 @@
+[package]
+name = "scripter-web"
+version = "0.3.0"
+edition = "2024"
+description = "Standalone live STT + real-time subtitle translation web app with direct Metal Whisper & MLX workers"
+publish = false
+
+[lib]
+name = "scripter_web"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scripter"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+cpal = "0.15"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+    "NSUUID",
+    "NSValue",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+whisper-rs = { version = "0.16", features = ["metal"] }

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scripter · 실시간 자막 번역</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="hud-hotspot" aria-hidden="true"></div>
+
+  <header id="hud">
+    <div class="hud-group">
+      <button id="mic-btn" type="button" data-i18n="liveStart">라이브 시작하기</button>
+      <span id="status-dot" aria-hidden="true"></span>
+      <span id="status-text" data-i18n="idle">대기 중</span>
+      <div id="level-track"><div id="level-fill"></div></div>
+    </div>
+
+    <div class="hud-group">
+      <label class="ctrl-label" for="audio-source" data-i18n="hudInput">입력</label>
+      <select id="audio-source">
+        <option value="loopback" data-i18n="srcLoopback" selected>PC 재생음 (루프백)</option>
+        <option value="both" data-i18n="srcBoth">PC 재생음 + 마이크</option>
+        <option value="mic" data-i18n="srcMic">마이크만</option>
+      </select>
+
+      <label class="ctrl-label" for="stt-lang" data-i18n="hudSpeech">음성</label>
+      <select id="stt-lang">
+        <option value="auto" data-i18n="langAuto">자동</option>
+        <option value="ko" data-i18n="langKo">한국어</option>
+        <option value="ja" data-i18n="langJa">일본어</option>
+        <option value="en" data-i18n="langEn">영어</option>
+      </select>
+
+      <label class="toggle-chip">
+        <input id="translate-toggle" type="checkbox" checked>
+        <span data-i18n="hudTranslate">번역</span>
+      </label>
+
+      <select id="target-lang" aria-label="번역 언어">
+        <option value="auto" data-i18n="targetAuto" selected>자동 (한→일 / 일·영→한)</option>
+        <option value="ko" data-i18n="langKo">한국어</option>
+        <option value="ja" data-i18n="langJa">일본어</option>
+        <option value="en" data-i18n="langEn">영어</option>
+      </select>
+    </div>
+
+    <div class="hud-group">
+      <button id="edit-layout-btn" type="button" data-i18n="editArea">영역 편집</button>
+      <button id="settings-btn" type="button" data-i18n="settings">설정</button>
+      <button id="clear-btn" type="button" data-i18n="clearCaptions">출력된 자막 지우기</button>
+      <button id="fullscreen-btn" type="button" data-i18n="fullscreen">전체화면</button>
+    </div>
+  </header>
+
+  <div id="settings-backdrop" hidden></div>
+  <section id="settings-drawer" hidden role="dialog" aria-modal="true" aria-label="설정">
+    <div class="drawer-head">
+      <h2 data-i18n="settings">설정</h2>
+      <button id="close-settings-btn" type="button" data-i18n="close">닫기</button>
+    </div>
+
+    <div class="settings-shell">
+      <nav class="settings-nav" role="tablist">
+        <button type="button" class="nav-item active" data-tab="devices" data-i18n="tabDevices">장치 · 모델</button>
+        <button type="button" class="nav-item" data-tab="design" data-i18n="tabDesign">디자인</button>
+        <button type="button" class="nav-item" data-tab="layout" data-i18n="tabLayout">자막 영역</button>
+        <button type="button" class="nav-item" data-tab="shortcuts" data-i18n="tabShortcuts">단축키</button>
+        <button type="button" class="nav-item" data-tab="reset" data-i18n="tabReset">초기화</button>
+      </nav>
+
+      <div class="settings-pane">
+        <div class="tab-panel active" data-panel="devices">
+          <h3 data-i18n="tabDevices">장치 · 모델</h3>
+          <label class="field">
+            <span data-i18n="appLanguage">앱 언어 (메뉴 · 설정)</span>
+            <select id="ui-lang-select">
+              <option value="system" id="ui-lang-system-opt">시스템 설정</option>
+              <option value="ko">한국어</option>
+              <option value="ja">日本語</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="audioInputSource">오디오 입력 소스</span>
+            <select id="audio-source-opt">
+              <option value="loopback" data-i18n="srcLoopbackLong">PC 재생음 (루프백 · 화상회의 / 비디오 스트리밍)</option>
+              <option value="both" data-i18n="srcBothLong">PC 재생음 + 마이크 동시 인식</option>
+              <option value="mic" data-i18n="srcMic">마이크만</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="loopbackDevice">루프백 장비</span>
+            <select id="loopback-select"></select>
+            <span class="setting-hint" data-i18n="loopbackHint">macOS 내장 루프백으로 별도 가상 드라이버 없이 화상회의·영상 소리를 바로 인식합니다.</span>
+          </label>
+          <label class="field">
+            <span data-i18n="micDevice">마이크 장치</span>
+            <select id="mic-select"></select>
+          </label>
+          <label class="field">
+            <span data-i18n="sttModel">음성인식 모델</span>
+            <select id="stt-model-select"></select>
+            <span id="stt-model-hint" class="setting-hint"></span>
+          </label>
+          <label class="field">
+            <span data-i18n="translationModel">번역 모델 (로컬 MLX 직접 호출)</span>
+            <select id="model-select"></select>
+          </label>
+        </div>
+
+        <div class="tab-panel" data-panel="design">
+          <h3 data-i18n="secBackground">배경</h3>
+          <div class="field-row">
+            <span data-i18n="bgColor">배경 색상</span>
+            <input id="bg-color" type="color" value="#000000">
+          </div>
+          <div class="preset-row">
+            <button type="button" class="bg-preset" data-color="#000000" data-i18n="bgBlack">블랙</button>
+            <button type="button" class="bg-preset" data-color="#ffffff" data-i18n="bgWhite">화이트</button>
+            <button type="button" class="bg-preset" data-color="#00b140" data-i18n="bgGreen">크로마 그린</button>
+            <button type="button" class="bg-preset" data-color="#0047bb" data-i18n="bgBlue">크로마 블루</button>
+          </div>
+          <label class="field">
+            <span><span data-i18n="captionOpacity">자막 박스 배경 불투명도</span> (<b id="caption-opacity-val">20</b>%)</span>
+            <input id="caption-opacity" type="range" min="0" max="100" value="20">
+          </label>
+
+          <hr class="section-sep">
+
+          <h3 data-i18n="secSrcCaption">음성인식 자막 (원문)</h3>
+          <label class="field">
+            <span data-i18n="font">폰트</span>
+            <select id="src-font">
+              <option value='system-ui, -apple-system, "Apple SD Gothic Neo", "Hiragino Sans", sans-serif' data-i18n="fontSystem">시스템 고딕</option>
+              <option value='"Apple SD Gothic Neo", "Noto Sans KR", sans-serif'>Apple SD Gothic Neo</option>
+              <option value='"Hiragino Sans", "Hiragino Kaku Gothic ProN", sans-serif'>Hiragino Sans</option>
+              <option value='"AppleMyungjo", "Hiragino Mincho ProN", Georgia, serif' data-i18n="fontSerif">명조 (세리프)</option>
+              <option value='ui-monospace, "SF Mono", Menlo, monospace' data-i18n="fontMono">고정폭 (모노스페이스)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span><span data-i18n="fontSize">글자 크기</span> (<b id="src-size-val">28</b>px)</span>
+            <input id="src-size" type="range" min="14" max="72" value="28">
+          </label>
+          <div class="field-row">
+            <span data-i18n="textColor">글자 색상</span>
+            <input id="src-color" type="color" value="#ffffff">
+          </div>
+          <label class="field">
+            <span><span data-i18n="srcMaxLines">음성인식 자막 최대 줄 수</span> (<b id="src-max-lines-val">2</b><span data-i18n="lineUnit">줄</span>)</span>
+            <input id="src-max-lines" type="range" min="1" max="6" value="2">
+          </label>
+
+          <hr class="section-sep">
+
+          <h3 data-i18n="secDstCaption">번역 자막</h3>
+          <label class="field">
+            <span data-i18n="font">폰트</span>
+            <select id="dst-font">
+              <option value='system-ui, -apple-system, "Apple SD Gothic Neo", "Hiragino Sans", sans-serif' data-i18n="fontSystem">시스템 고딕</option>
+              <option value='"Apple SD Gothic Neo", "Noto Sans KR", sans-serif'>Apple SD Gothic Neo</option>
+              <option value='"Hiragino Sans", "Hiragino Kaku Gothic ProN", sans-serif'>Hiragino Sans</option>
+              <option value='"AppleMyungjo", "Hiragino Mincho ProN", Georgia, serif' data-i18n="fontSerif">명조 (세리프)</option>
+              <option value='ui-monospace, "SF Mono", Menlo, monospace' data-i18n="fontMono">고정폭 (모노스페이스)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span><span data-i18n="fontSize">글자 크기</span> (<b id="dst-size-val">24</b>px)</span>
+            <input id="dst-size" type="range" min="14" max="72" value="24">
+          </label>
+          <div class="field-row">
+            <span data-i18n="textColor">글자 색상</span>
+            <input id="dst-color" type="color" value="#fde047">
+          </div>
+          <label class="field">
+            <span><span data-i18n="dstMaxLines">번역 자막 최대 줄 수</span> (<b id="dst-max-lines-val">2</b><span data-i18n="lineUnit">줄</span>)</span>
+            <input id="dst-max-lines" type="range" min="1" max="6" value="2">
+          </label>
+        </div>
+
+        <div class="tab-panel" data-panel="layout">
+          <h3 data-i18n="tabLayout">자막 영역</h3>
+          <div class="field">
+            <span data-i18n="posPresetLabel">위치 테마</span>
+            <div class="preset-row">
+              <button type="button" class="pos-preset" data-pos="bottom" data-i18n="posBottom">아래</button>
+              <button type="button" class="pos-preset" data-pos="top" data-i18n="posTop">위</button>
+              <button type="button" class="pos-preset" data-pos="center" data-i18n="posCenter">중앙</button>
+              <button type="button" class="pos-preset" data-pos="left" data-i18n="posLeft">왼쪽</button>
+              <button type="button" class="pos-preset" data-pos="right" data-i18n="posRight">오른쪽</button>
+            </div>
+          </div>
+          <div class="preset-row">
+            <button id="drawer-edit-layout-btn" type="button" class="primary" data-i18n="directEdit">사각형 직접 편집</button>
+            <button id="reset-layout-btn" type="button" data-i18n="resetLayout">하단 20% 기본위치로 초기화</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="shortcuts">
+          <h3 data-i18n="shortcutHeading">단축키 설정</h3>
+          <p class="setting-hint" data-i18n="shortcutHint">입력 칸을 클릭한 뒤 원하는 단축키 조합을 누르세요 (ESC로 취소).</p>
+          <div class="field-row">
+            <span data-i18n="scToggleMic">음성인식 (라이브 시작/중지)</span>
+            <input id="sc-toggle-mic" class="shortcut-input" type="text" readonly>
+          </div>
+          <div class="field-row">
+            <span data-i18n="scToggleTranslate">번역 켜기/끄기</span>
+            <input id="sc-toggle-translate" class="shortcut-input" type="text" readonly>
+          </div>
+          <div class="field-row">
+            <span data-i18n="scClear">출력된 자막 지우기</span>
+            <input id="sc-clear" class="shortcut-input" type="text" readonly>
+          </div>
+          <div class="field-row">
+            <span data-i18n="scCycleStt">음성인식 언어 전환</span>
+            <input id="sc-cycle-stt" class="shortcut-input" type="text" readonly>
+          </div>
+          <div class="field-row">
+            <span data-i18n="scCycleTarget">번역 언어 전환</span>
+            <input id="sc-cycle-target" class="shortcut-input" type="text" readonly>
+          </div>
+          <div class="preset-row">
+            <button id="reset-shortcuts-btn" type="button" data-i18n="resetShortcuts">기본 단축키 복원</button>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="reset">
+          <h3 data-i18n="tabReset">초기화</h3>
+          <p class="setting-hint" data-i18n="resetHint">모든 색상, 폰트, 자막 위치, 단축키를 처음 상태로 되돌립니다.</p>
+          <button id="reset-all-btn" type="button" class="danger-btn" data-i18n="resetAll">모든 테마·설정 초기화</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="edit-banner" hidden>
+    <span data-i18n="posPresetLabel">위치 테마:</span>
+    <button type="button" class="pos-preset" data-pos="bottom" data-i18n="posBottom">아래</button>
+    <button type="button" class="pos-preset" data-pos="top" data-i18n="posTop">위</button>
+    <button type="button" class="pos-preset" data-pos="center" data-i18n="posCenter">중앙</button>
+    <button type="button" class="pos-preset" data-pos="left" data-i18n="posLeft">왼쪽</button>
+    <button type="button" class="pos-preset" data-pos="right" data-i18n="posRight">오른쪽</button>
+    <button id="reset-layout-inline-btn" type="button" data-i18n="resetShort">기본 초기화</button>
+    <button id="done-edit-btn" type="button" class="primary" data-i18n="doneEdit">편집 완료</button>
+  </div>
+
+  <div id="toast" hidden role="status" aria-live="polite"></div>
+
+  <!-- Independent draggable/resizable subtitle boxes -->
+  <section id="src-box" class="caption-box" data-box="src" aria-live="polite">
+    <div class="box-tag"><span data-i18n="srcBoxTag">음성인식 영역</span> <span class="box-dims"></span></div>
+    <div id="src-line" class="caption-line"></div>
+    <div class="resize-handle nw" data-dir="nw"></div>
+    <div class="resize-handle ne" data-dir="ne"></div>
+    <div class="resize-handle sw" data-dir="sw"></div>
+    <div class="resize-handle se" data-dir="se"></div>
+  </section>
+
+  <section id="dst-box" class="caption-box" data-box="dst" aria-live="polite">
+    <div class="box-tag"><span data-i18n="dstBoxTag">번역자막 영역</span> <span class="box-dims"></span></div>
+    <div id="dst-line" class="caption-line"></div>
+    <div class="resize-handle nw" data-dir="nw"></div>
+    <div class="resize-handle ne" data-dir="ne"></div>
+    <div class="resize-handle sw" data-dir="sw"></div>
+    <div class="resize-handle se" data-dir="se"></div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

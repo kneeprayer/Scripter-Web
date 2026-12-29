@@ -106,6 +106,13 @@ const I18N = {
     lbSystem: '전체 시스템 오디오 (macOS 내장 루프백)',
     lbOutputPrefix: '출력 루프백 · ',
     lbInputPrefix: '입력 루프백 장치 · ',
+    shortcutNone: '없음',
+    micFallbackPrefix: '마이크',
+    sttBackendMetal: '내장 Metal',
+    sttBackendMlx: '직접 MLX',
+    sttEnOnlyTag: '영어 전용',
+    sttNotReady: '음성인식 모델 미로드',
+    errGeneric: '오류',
   },
   ja: {
     pageTitle: 'Scripter · リアルタイム字幕翻訳',
@@ -208,6 +215,13 @@ const I18N = {
     lbSystem: 'システム音声全体 (macOS内蔵ループバック)',
     lbOutputPrefix: '出力ループバック · ',
     lbInputPrefix: '入力ループバック · ',
+    shortcutNone: 'なし',
+    micFallbackPrefix: 'マイク',
+    sttBackendMetal: '内蔵 Metal',
+    sttBackendMlx: '直接 MLX',
+    sttEnOnlyTag: '英語専用',
+    sttNotReady: '音声認識モデル未読込',
+    errGeneric: 'エラー',
   },
   en: {
     pageTitle: 'Scripter · Live Subtitle Translator',
@@ -310,6 +324,13 @@ const I18N = {
     lbSystem: 'All System Audio (macOS Built-in Loopback)',
     lbOutputPrefix: 'Output Loopback · ',
     lbInputPrefix: 'Input Loopback · ',
+    shortcutNone: 'None',
+    micFallbackPrefix: 'Microphone',
+    sttBackendMetal: 'Built-in Metal',
+    sttBackendMlx: 'Direct MLX',
+    sttEnOnlyTag: 'English only',
+    sttNotReady: 'Speech model not loaded',
+    errGeneric: 'Error',
   },
 };
 
@@ -416,19 +437,67 @@ const DEFAULT_PREFS = {
   },
 };
 
+const ALLOWED_FONTS = new Set([
+  'system-ui, -apple-system, "Apple SD Gothic Neo", "Hiragino Sans", sans-serif',
+  '"Apple SD Gothic Neo", "Noto Sans KR", sans-serif',
+  '"Hiragino Sans", "Hiragino Kaku Gothic ProN", sans-serif',
+  '"AppleMyungjo", "Hiragino Mincho ProN", Georgia, serif',
+  'ui-monospace, "SF Mono", Menlo, monospace',
+]);
+
+function sanitizeHexColor(val, fallback) {
+  return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val) ? val : fallback;
+}
+
+function sanitizeFont(val, fallback) {
+  return typeof val === 'string' && ALLOWED_FONTS.has(val) ? val : fallback;
+}
+
+function clampNum(val, min, max, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function sanitizeBox(raw, fallback) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const width = clampNum(r.width, 15, 100, fallback.width);
+  const height = clampNum(r.height, 5, 100, fallback.height);
+  const left = clampNum(r.left, 0, 100 - width, fallback.left);
+  const top = clampNum(r.top, 0, 100 - height, fallback.top);
+  return { left, top, width, height };
+}
+
 function loadPrefs() {
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    const safeRaw = raw && typeof raw === 'object' ? raw : {};
     return {
-      ...DEFAULT_PREFS,
-      ...raw,
+      uiLang: ['system', 'ko', 'ja', 'en'].includes(safeRaw.uiLang) ? safeRaw.uiLang : DEFAULT_PREFS.uiLang,
+      audioSource: ['loopback', 'both', 'mic'].includes(safeRaw.audioSource) ? safeRaw.audioSource : DEFAULT_PREFS.audioSource,
+      loopbackDevice: typeof safeRaw.loopbackDevice === 'string' && safeRaw.loopbackDevice.length <= 256 ? safeRaw.loopbackDevice : DEFAULT_PREFS.loopbackDevice,
+      sttLang: LANG_ORDER.includes(safeRaw.sttLang) ? safeRaw.sttLang : DEFAULT_PREFS.sttLang,
+      targetLang: LANG_ORDER.includes(safeRaw.targetLang) ? safeRaw.targetLang : DEFAULT_PREFS.targetLang,
+      translateEnabled: typeof safeRaw.translateEnabled === 'boolean' ? safeRaw.translateEnabled : DEFAULT_PREFS.translateEnabled,
+      sttModel: typeof safeRaw.sttModel === 'string' && safeRaw.sttModel.length <= 256 ? safeRaw.sttModel : DEFAULT_PREFS.sttModel,
+      model: typeof safeRaw.model === 'string' && safeRaw.model.length <= 256 ? safeRaw.model : DEFAULT_PREFS.model,
+      micId: typeof safeRaw.micId === 'string' && safeRaw.micId.length <= 256 ? safeRaw.micId : DEFAULT_PREFS.micId,
+      bgColor: sanitizeHexColor(safeRaw.bgColor, DEFAULT_PREFS.bgColor),
+      captionOpacity: Math.round(clampNum(safeRaw.captionOpacity, 0, 100, DEFAULT_PREFS.captionOpacity)),
+      srcFont: sanitizeFont(safeRaw.srcFont, DEFAULT_PREFS.srcFont),
+      srcSize: Math.round(clampNum(safeRaw.srcSize, 14, 72, DEFAULT_PREFS.srcSize)),
+      srcColor: sanitizeHexColor(safeRaw.srcColor, DEFAULT_PREFS.srcColor),
+      srcMaxLines: Math.round(clampNum(safeRaw.srcMaxLines, 1, 6, DEFAULT_PREFS.srcMaxLines)),
+      dstFont: sanitizeFont(safeRaw.dstFont, DEFAULT_PREFS.dstFont),
+      dstSize: Math.round(clampNum(safeRaw.dstSize, 14, 72, DEFAULT_PREFS.dstSize)),
+      dstColor: sanitizeHexColor(safeRaw.dstColor, DEFAULT_PREFS.dstColor),
+      dstMaxLines: Math.round(clampNum(safeRaw.dstMaxLines, 1, 6, DEFAULT_PREFS.dstMaxLines)),
       shortcuts: {
         ...DEFAULT_PREFS.shortcuts,
-        ...(raw.shortcuts || {}),
+        ...(safeRaw.shortcuts && typeof safeRaw.shortcuts === 'object' ? safeRaw.shortcuts : {}),
       },
       boxes: {
-        src: { ...DEFAULT_PREFS.boxes.src, ...(raw.boxes && raw.boxes.src) },
-        dst: { ...DEFAULT_PREFS.boxes.dst, ...(raw.boxes && raw.boxes.dst) },
+        src: sanitizeBox(safeRaw.boxes && safeRaw.boxes.src, DEFAULT_PREFS.boxes.src),
+        dst: sanitizeBox(safeRaw.boxes && safeRaw.boxes.dst, DEFAULT_PREFS.boxes.dst),
       },
     };
   } catch {
@@ -512,8 +581,13 @@ const dstLine = document.getElementById('dst-line');
 
 // Runtime state
 let running = false;
+let starting = false;
+let sessionGen = 0;
 let editingLayout = false;
 let availableSttModels = [];
+let availableLoopbackDevices = [];
+let availableLlmModels = [];
+let availableMics = [];
 let ws = null;
 let audioCtx = null;
 let mediaStream = null;
@@ -522,12 +596,13 @@ let analyser = null;
 let meterRaf = 0;
 let toastTimer = 0;
 
-let committedSrc = '';
-let committedDst = '';
+// Structured ordered final utterances so overlapping translations never drop or wipe live captions
+const MAX_FINAL_ITEMS = 12;
+let finalItems = [];
 let liveSrc = '';
 let liveDst = '';
 let activeSeq = 0;
-let finalSeq = 0;
+let clearedBeforeSeq = 0;
 
 function showToast(msg) {
   if (!toastEl) return;
@@ -539,6 +614,13 @@ function showToast(msg) {
   }, 1600);
 }
 
+function cancelShortcutRecording() {
+  if (!recordingShortcutKey) return;
+  recordingShortcutKey = null;
+  document.querySelectorAll('.shortcut-input').forEach((inp) => inp.classList.remove('recording'));
+  renderShortcutInputs();
+}
+
 // Settings modal open/close & category tabs
 function setSettingsOpen(open) {
   settingsDrawer.hidden = !open;
@@ -548,15 +630,14 @@ function setSettingsOpen(open) {
     showHud(false);
     loadLoopbackDevices();
   } else {
-    recordingShortcutKey = null;
-    document.querySelectorAll('.shortcut-input').forEach((inp) => inp.classList.remove('recording'));
-    renderShortcutInputs();
+    cancelShortcutRecording();
     scheduleHudHide();
   }
 }
 
 document.querySelectorAll('.settings-nav .nav-item').forEach((btn) => {
   btn.addEventListener('click', () => {
+    cancelShortcutRecording();
     const tab = btn.dataset.tab;
     document.querySelectorAll('.settings-nav .nav-item').forEach((b) => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.settings-pane .tab-panel').forEach((p) => p.classList.toggle('active', p.dataset.panel === tab));
@@ -587,11 +668,19 @@ function applyUiLanguage() {
   if (uiLangSelect) {
     uiLangSelect.value = prefs.uiLang || 'system';
   }
+  if (targetLangEl) targetLangEl.setAttribute('aria-label', t('toastTarget'));
+  if (settingsDrawer) settingsDrawer.setAttribute('aria-label', t('settings'));
   micBtn.textContent = running ? t('liveStop') : t('liveStart');
-  if (!running) statusText.textContent = t('idle');
+  if (!running) {
+    statusText.textContent = t('idle');
+  } else {
+    statusText.textContent = `${getSourceLabel(prefs.audioSource)} ${t('liveActive')}`;
+  }
   updateFullscreenButton();
   renderSttModelOptions();
-  loadLoopbackDevices();
+  renderLoopbackOptions();
+  renderMicOptions();
+  renderLlmModelOptions();
 }
 
 function applyThemeAndControls() {
@@ -640,7 +729,7 @@ function applyThemeAndControls() {
 }
 
 function formatShortcutDisplay(accel) {
-  if (!accel) return '없음';
+  if (!accel) return t('shortcutNone');
   return accel
     .replace(/CmdOrCtrl/g, '⌘')
     .replace(/Command/g, '⌘')
@@ -712,7 +801,7 @@ function applyPositionPreset(key) {
 function toggleTranslate(forceVal) {
   prefs.translateEnabled = typeof forceVal === 'boolean' ? forceVal : !prefs.translateEnabled;
   if (!prefs.translateEnabled) {
-    committedDst = '';
+    finalItems = finalItems.map((it) => ({ ...it, dst: '' }));
     liveDst = '';
   }
   savePrefs();
@@ -759,9 +848,15 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.key === 'Escape' && !settingsDrawer.hidden) {
-    setSettingsOpen(false);
-    return;
+  if (e.key === 'Escape') {
+    if (!settingsDrawer.hidden) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (editingLayout) {
+      setEditMode(false);
+      return;
+    }
   }
 
   const accel = keyEventToAccel(e);
@@ -818,6 +913,13 @@ function activeSttModel() {
   return chosen;
 }
 
+function formatSttModelLabel(m) {
+  const base = m.label || m.id;
+  const backendTag = m.backend === 'parakeet' ? t('sttBackendMlx') : t('sttBackendMetal');
+  const suffix = m.english_only ? `${t('sttEnOnlyTag')} · ${backendTag}` : backendTag;
+  return `${base} (${suffix})`;
+}
+
 function renderSttModelOptions() {
   const isEn = prefs.sttLang === 'en';
   sttModelSelect.innerHTML = '';
@@ -832,7 +934,8 @@ function renderSttModelOptions() {
     opt.value = m.id;
     const disabled = !isEn && Boolean(m.english_only);
     opt.disabled = disabled;
-    opt.textContent = disabled ? `${m.label} — ${t('sttEnOnlySuffix')}` : m.label;
+    const lbl = formatSttModelLabel(m);
+    opt.textContent = disabled ? `${lbl} — ${t('sttEnOnlySuffix')}` : lbl;
     sttModelSelect.appendChild(opt);
   }
 
@@ -891,7 +994,7 @@ function renderOne(boxEl, lineEl, committed, live, previewText, visible) {
       boxEl.classList.remove('has-text');
       lineEl.textContent = '';
     }
-    return { committed, live };
+    return;
   }
 
   boxEl.classList.add('has-text');
@@ -901,30 +1004,19 @@ function renderOne(boxEl, lineEl, committed, live, previewText, visible) {
     lineEl.scrollHeight > lineEl.clientHeight + 1 ||
     boxEl.scrollHeight > boxEl.clientHeight + 1;
 
-  if (overflow && committed) {
-    const nextLive = fitBlock(boxEl, lineEl, live || combined);
-    return { committed: '', live: nextLive };
-  }
   if (overflow) {
-    const nextLive = fitBlock(boxEl, lineEl, combined);
-    return { committed: '', live: nextLive };
+    // Non-destructive display fit: show latest live segment or trim from start without corrupting stored utterances
+    const preferred = live || combined;
+    fitBlock(boxEl, lineEl, preferred);
   }
-  return { committed, live };
 }
 
 function renderSubtitles() {
-  const srcRes = renderOne(
-    srcBox,
-    srcLine,
-    committedSrc,
-    liveSrc,
-    t('srcPreview'),
-    true,
-  );
-  committedSrc = srcRes.committed;
-  liveSrc = srcRes.live;
+  const committedSrc = finalItems.map((it) => it.src).filter(Boolean).join(' ').trim();
+  const committedDst = finalItems.map((it) => it.dst).filter(Boolean).join(' ').trim();
 
-  const dstRes = renderOne(
+  renderOne(srcBox, srcLine, committedSrc, liveSrc, t('srcPreview'), true);
+  renderOne(
     dstBox,
     dstLine,
     committedDst,
@@ -932,13 +1024,11 @@ function renderSubtitles() {
     t('dstPreview'),
     Boolean(prefs.translateEnabled),
   );
-  committedDst = dstRes.committed;
-  liveDst = dstRes.live;
 }
 
 function clearSubtitles() {
-  committedSrc = '';
-  committedDst = '';
+  clearedBeforeSeq = Math.max(clearedBeforeSeq, activeSeq);
+  finalItems = [];
   liveSrc = '';
   liveDst = '';
   renderSubtitles();
@@ -1098,59 +1188,71 @@ fullscreenBtn.addEventListener('click', () => {
   }
 });
 
+function renderLoopbackOptions() {
+  loopbackSelect.innerHTML = '';
+  if (!availableLoopbackDevices.length) {
+    const opt = document.createElement('option');
+    opt.value = 'system';
+    opt.textContent = t('lbSystem');
+    loopbackSelect.appendChild(opt);
+    return;
+  }
+  for (const d of availableLoopbackDevices) {
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    opt.textContent = localizeLoopbackLabel(d.id, d.label);
+    loopbackSelect.appendChild(opt);
+  }
+  const desired = prefs.loopbackDevice || 'system';
+  loopbackSelect.value = [...loopbackSelect.options].some((o) => o.value === desired)
+    ? desired
+    : 'system';
+}
+
 // Devices & Models
 async function loadLoopbackDevices() {
   try {
     const res = await fetch('/api/loopback-devices');
     const data = await res.json();
-    const devices = data.devices || [];
-    loopbackSelect.innerHTML = '';
-    if (!devices.length) {
-      const opt = document.createElement('option');
-      opt.value = 'system';
-      opt.textContent = t('lbSystem');
-      loopbackSelect.appendChild(opt);
-      return;
-    }
-    for (const d of devices) {
-      const opt = document.createElement('option');
-      opt.value = d.id;
-      opt.textContent = localizeLoopbackLabel(d.id, d.label);
-      loopbackSelect.appendChild(opt);
-    }
-    const desired = prefs.loopbackDevice || 'system';
-    loopbackSelect.value = [...loopbackSelect.options].some((o) => o.value === desired)
-      ? desired
-      : 'system';
-  } catch {}
+    availableLoopbackDevices = data.devices || [];
+    renderLoopbackOptions();
+  } catch {
+    renderLoopbackOptions();
+  }
+}
+
+function renderMicOptions(selectedId) {
+  const prev = selectedId !== undefined ? selectedId : (prefs.micId || micSelect.value);
+  micSelect.innerHTML = '';
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = t('defaultMic');
+  micSelect.appendChild(defOpt);
+  for (let i = 0; i < availableMics.length; i++) {
+    const d = availableMics[i];
+    if (!d.id) continue;
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    opt.textContent = d.label || `${t('micFallbackPrefix')} ${i + 1}`;
+    micSelect.appendChild(opt);
+  }
+  micSelect.value = prev && [...micSelect.options].some((o) => o.value === prev) ? prev : '';
 }
 
 async function loadMics(selectedId) {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    renderMicOptions(selectedId);
+    return;
+  }
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
-    const mics = devices
+    availableMics = devices
       .filter((d) => d.kind === 'audioinput')
-      .map((d, idx) => ({
-        id: d.deviceId,
-        label: d.label || `마이크 ${idx + 1}`,
-      }));
-
-    const prev = selectedId !== undefined ? selectedId : (prefs.micId || micSelect.value);
-    micSelect.innerHTML = '';
-    const defOpt = document.createElement('option');
-    defOpt.value = '';
-    defOpt.textContent = t('defaultMic');
-    micSelect.appendChild(defOpt);
-    for (const d of mics) {
-      if (!d.id) continue;
-      const opt = document.createElement('option');
-      opt.value = d.id;
-      opt.textContent = d.label;
-      micSelect.appendChild(opt);
-    }
-    micSelect.value = prev && [...micSelect.options].some((o) => o.value === prev) ? prev : '';
-  } catch {}
+      .map((d) => ({ id: d.deviceId, label: d.label || '' }));
+    renderMicOptions(selectedId);
+  } catch {
+    renderMicOptions(selectedId);
+  }
 }
 
 async function loadSttModels() {
@@ -1160,40 +1262,44 @@ async function loadSttModels() {
     const raw = data.models || [];
     availableSttModels = raw.map((item) =>
       typeof item === 'string'
-        ? { id: item, label: item, english_only: item.toLowerCase().includes('distil') || item.toLowerCase().includes('.en') }
+        ? { id: item, label: item, backend: 'whisper', english_only: item.toLowerCase().includes('distil') || item.toLowerCase().includes('.en') }
         : item,
     );
-    if (!availableSttModels.length) {
-      sttModelSelect.innerHTML = '<option value="auto">자동</option>';
-      return;
-    }
     renderSttModelOptions();
-  } catch {}
+  } catch {
+    renderSttModelOptions();
+  }
+}
+
+function renderLlmModelOptions() {
+  modelSelect.innerHTML = '';
+  if (!availableLlmModels.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = t('noLlmModel');
+    modelSelect.appendChild(opt);
+    return;
+  }
+  for (const id of availableLlmModels) {
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = id;
+    modelSelect.appendChild(opt);
+  }
+  if (prefs.model && availableLlmModels.includes(prefs.model)) {
+    modelSelect.value = prefs.model;
+  }
 }
 
 async function loadModels() {
   try {
     const res = await fetch('/api/models');
     const data = await res.json();
-    const models = data.models || [];
-    modelSelect.innerHTML = '';
-    if (!models.length) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = t('noLlmModel');
-      modelSelect.appendChild(opt);
-      return;
-    }
-    for (const id of models) {
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = id;
-      modelSelect.appendChild(opt);
-    }
-    if (prefs.model && models.includes(prefs.model)) {
-      modelSelect.value = prefs.model;
-    }
-  } catch {}
+    availableLlmModels = data.models || [];
+    renderLlmModelOptions();
+  } catch {
+    renderLlmModelOptions();
+  }
 }
 
 // Local Audio Meter + WebSocket STT
@@ -1213,45 +1319,73 @@ function startLocalMeter() {
   meterRaf = requestAnimationFrame(tick);
 }
 
-async function attachBrowserMic() {
+async function attachBrowserMic(gen) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
-  audioCtx = new Ctx();
-  if (audioCtx.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
+  const ctx = new Ctx();
+  audioCtx = ctx;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
   }
 
-  const audioConstraints = {
+  const baseAudioConstraints = {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
   };
   const chosenMic = micSelect.value || prefs.micId;
-  if (chosenMic) {
-    audioConstraints.deviceId = { exact: chosenMic };
+  const audioConstraints = chosenMic
+    ? { ...baseAudioConstraints, deviceId: { ideal: chosenMic } }
+    : baseAudioConstraints;
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+  } catch (err) {
+    if (gen !== sessionGen) {
+      ctx.close().catch(() => {});
+      return;
+    }
+    if (chosenMic && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+      prefs.micId = '';
+      savePrefs();
+      stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+    } else {
+      throw err;
+    }
   }
 
-  mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+  if (gen !== sessionGen) {
+    stream.getTracks().forEach((tr) => tr.stop());
+    ctx.close().catch(() => {});
+    return;
+  }
+
+  mediaStream = stream;
   const track = mediaStream.getAudioTracks()[0];
   const activeId = track && track.getSettings ? track.getSettings().deviceId : '';
   await loadMics(prefs.micId || activeId);
 
-  if (audioCtx.state === 'suspended') {
-    await audioCtx.resume();
-  }
+  if (gen !== sessionGen) return;
 
-  const source = audioCtx.createMediaStreamSource(mediaStream);
-  analyser = audioCtx.createAnalyser();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
+  if (gen !== sessionGen) return;
+
+  const source = ctx.createMediaStreamSource(mediaStream);
+  analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
   source.connect(analyser);
 
-  const mute = audioCtx.createGain();
+  const mute = ctx.createGain();
   mute.gain.value = 0.00001;
 
   let attached = false;
-  if (audioCtx.audioWorklet) {
+  if (ctx.audioWorklet) {
     try {
-      await audioCtx.audioWorklet.addModule('/worklet.js');
-      workletNode = new AudioWorkletNode(audioCtx, 'pcm16-worklet');
+      await ctx.audioWorklet.addModule('/worklet.js');
+      if (gen !== sessionGen) return;
+      workletNode = new AudioWorkletNode(ctx, 'pcm16-worklet');
       workletNode.port.onmessage = (ev) => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(ev.data);
@@ -1259,55 +1393,69 @@ async function attachBrowserMic() {
       };
       source.connect(workletNode);
       workletNode.connect(mute);
-      mute.connect(audioCtx.destination);
+      mute.connect(ctx.destination);
       attached = true;
     } catch {
       attached = false;
     }
   }
 
-  if (!attached) {
-    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  if (!attached && gen === sessionGen) {
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
     const targetRate = 16000;
-    const ratio = audioCtx.sampleRate / targetRate;
+    const chunkSamples = 1600; // Exact 100ms chunks matching worklet.js & server loopback
+    const ratio = ctx.sampleRate / targetRate;
+    const chunkBuf = new Int16Array(chunkSamples);
+    let offset = 0;
     let srcPos = 0;
     processor.onaudioprocess = (ev) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const ch = ev.inputBuffer.getChannelData(0);
-      const out = [];
       while (srcPos < ch.length) {
         const idx = Math.floor(srcPos);
         const frac = srcPos - idx;
         const s0 = ch[idx];
         const s1 = idx + 1 < ch.length ? ch[idx + 1] : s0;
         const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-        out.push(sample < 0 ? sample * 0x8000 : sample * 0x7fff);
+        chunkBuf[offset++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        if (offset >= chunkSamples) {
+          ws.send(chunkBuf.buffer.slice(0));
+          offset = 0;
+        }
         srcPos += ratio;
       }
       srcPos -= ch.length;
-      if (out.length) ws.send(new Int16Array(out).buffer);
     };
     source.connect(processor);
     processor.connect(mute);
-    mute.connect(audioCtx.destination);
+    mute.connect(ctx.destination);
     workletNode = processor;
   }
 }
 
 async function start() {
+  if (starting || running) return;
+  starting = true;
+  const gen = ++sessionGen;
+  activeSeq = 0;
+  clearedBeforeSeq = 0;
+
   try {
     statusText.textContent = t('connecting');
     const srcMode = prefs.audioSource || 'loopback';
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/api/ws`);
-    ws.binaryType = 'arraybuffer';
+    const socket = new WebSocket(`${proto}//${location.host}/api/ws`);
+    socket.binaryType = 'arraybuffer';
+    ws = socket;
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (ws !== socket) return;
       pushConfig();
     };
 
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (ws !== socket) return;
       let data;
       try {
         data = JSON.parse(ev.data);
@@ -1321,13 +1469,11 @@ async function start() {
         if (data.stt_model && [...sttModelSelect.options].some((o) => o.value === data.stt_model)) {
           if (!sttModelSelect.value) sttModelSelect.value = data.stt_model;
         }
-        pushConfig();
         statusDot.className = 'listening';
         statusText.textContent = data.stt_ready
           ? `${getSourceLabel(prefs.audioSource)} ${t('liveActive')}`
-          : 'Whisper';
+          : t('sttNotReady');
       } else if (data.type === 'level') {
-        // Server-side meter drives level bar in loopback mode
         if (!analyser && levelFill) {
           const pct = Math.min(100, Math.round((data.rms || 0) * 1400));
           levelFill.style.width = `${pct}%`;
@@ -1336,17 +1482,23 @@ async function start() {
         statusDot.className = data.speaking ? 'speaking' : 'listening';
         statusText.textContent = data.speaking ? t('detecting') : t('liveIdle');
       } else if (data.type === 'subtitle') {
-        if (data.seq < finalSeq) return;
+        if (data.seq <= clearedBeforeSeq) return;
         if (data.is_final) {
-          finalSeq = data.seq;
-          activeSeq = data.seq;
-          if (data.dst_pending) {
-            liveSrc = data.src || '';
-          } else {
-            committedSrc = [committedSrc, data.src].filter(Boolean).join(' ').trim();
-            if (prefs.translateEnabled && data.dst) {
-              committedDst = [committedDst, data.dst].filter(Boolean).join(' ').trim();
+          let item = finalItems.find((it) => it.gen === gen && it.seq === data.seq);
+          if (!item) {
+            item = { gen, seq: data.seq, src: data.src || '', dst: '' };
+            finalItems.push(item);
+            if (finalItems.length > MAX_FINAL_ITEMS) {
+              finalItems.shift();
             }
+          } else if (data.src) {
+            item.src = data.src;
+          }
+          if (!data.dst_pending && prefs.translateEnabled && data.dst) {
+            item.dst = data.dst;
+          }
+          if (data.seq >= activeSeq) {
+            activeSeq = data.seq;
             liveSrc = '';
             liveDst = '';
           }
@@ -1360,30 +1512,50 @@ async function start() {
           renderSubtitles();
         }
       } else if (data.type === 'error' || data.type === 'warn') {
-        statusText.textContent = data.message || '오류';
+        const msg = data.message || t('errGeneric');
+        statusText.textContent = msg;
+        showToast(msg);
       }
     };
 
-    ws.onclose = () => {
-      if (running) stop();
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      if (running || starting) stop();
     };
 
     if (srcMode === 'mic' || srcMode === 'both') {
-      await attachBrowserMic();
+      await attachBrowserMic(gen);
     }
 
+    if (gen !== sessionGen || ws !== socket) {
+      return;
+    }
+    if (socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      stop();
+      return;
+    }
+
+    starting = false;
     running = true;
     if (analyser) startLocalMeter();
     micBtn.textContent = t('liveStop');
     micBtn.classList.add('active');
   } catch (err) {
-    statusText.textContent = err.message || 'Error';
-    stop();
+    if (gen !== sessionGen) return;
+    starting = false;
+    const msg = (err && err.message) || t('errGeneric');
+    stop({ preserveStatus: true });
+    statusText.textContent = msg;
+    showToast(msg);
   }
 }
 
-function stop() {
+function stop(opts = {}) {
+  sessionGen += 1;
+  starting = false;
   running = false;
+  activeSeq = 0;
+  clearedBeforeSeq = 0;
   if (meterRaf) {
     cancelAnimationFrame(meterRaf);
     meterRaf = 0;
@@ -1392,7 +1564,9 @@ function stop() {
   micBtn.textContent = t('liveStart');
   micBtn.classList.remove('active');
   statusDot.className = '';
-  statusText.textContent = t('idle');
+  if (!opts.preserveStatus) {
+    statusText.textContent = t('idle');
+  }
   if (levelFill) levelFill.style.width = '0%';
 
   if (workletNode) {
@@ -1401,7 +1575,7 @@ function stop() {
     workletNode = null;
   }
   if (mediaStream) {
-    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream.getTracks().forEach((tr) => tr.stop());
     mediaStream = null;
   }
   if (audioCtx) {
@@ -1409,10 +1583,14 @@ function stop() {
     audioCtx = null;
   }
   if (ws) {
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-      ws.close();
-    }
+    const oldWs = ws;
     ws = null;
+    oldWs.onopen = null;
+    oldWs.onmessage = null;
+    oldWs.onclose = null;
+    if (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING) {
+      oldWs.close();
+    }
   }
 }
 
@@ -1519,16 +1697,24 @@ resetLayoutBtn.addEventListener('click', resetBoxes);
 resetLayoutInlineBtn.addEventListener('click', resetBoxes);
 
 resetShortcutsBtn.addEventListener('click', () => {
+  cancelShortcutRecording();
   prefs.shortcuts = structuredClone(DEFAULT_PREFS.shortcuts);
   savePrefs();
   renderShortcutInputs();
 });
 
 resetAllBtn.addEventListener('click', () => {
+  cancelShortcutRecording();
+  const prevSource = prefs.audioSource;
   prefs = structuredClone(DEFAULT_PREFS);
   savePrefs();
   applyThemeAndControls();
-  pushConfig();
+  if (running && prevSource !== prefs.audioSource) {
+    stop();
+    start();
+  } else {
+    pushConfig();
+  }
 });
 
 bgColorEl.addEventListener('input', () => {

@@ -5,13 +5,39 @@ pub mod stt;
 pub mod translate;
 
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::json;
+
+const API_RATE_WINDOW: Duration = Duration::from_secs(10);
+const API_RATE_MAX_REQUESTS: usize = 40;
+
+static API_RATE_BUCKETS: LazyLock<Mutex<Vec<Instant>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn check_api_guard(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    // Reject DNS rebinding attempts via non-loopback Host headers
+    if let Some(host) = headers.get(header::HOST) {
+        let ok = host.to_str().ok().is_some_and(stt::is_allowed_host);
+        if !ok {
+            return Err((StatusCode::FORBIDDEN, "Forbidden Host header"));
+        }
+    }
+    // Simple sliding-window rate limit for local discovery endpoints
+    let now = Instant::now();
+    let mut hits = API_RATE_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    hits.retain(|t| now.duration_since(*t) < API_RATE_WINDOW);
+    if hits.len() >= API_RATE_MAX_REQUESTS {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "Too many requests"));
+    }
+    hits.push(now);
+    Ok(())
+}
 
 pub fn router() -> Router {
     Router::new()
@@ -38,21 +64,61 @@ pub fn router() -> Router {
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
 }
 
-async fn list_loopback_devices_endpoint() -> impl IntoResponse {
-    Json(json!({ "devices": loopback::list_loopback_devices() }))
+pub async fn shutdown() {
+    stt::shutdown_workers().await;
+    translate::shutdown_worker().await;
 }
 
-async fn list_models() -> impl IntoResponse {
-    match translate::list_models().await {
-        Ok(models) => Json(json!({ "models": models })),
-        Err(err) => Json(json!({ "models": [], "error": err })),
+async fn list_loopback_devices_endpoint(headers: HeaderMap) -> impl IntoResponse {
+    if let Err(err) = check_api_guard(&headers) {
+        return err.into_response();
+    }
+    let devices = tokio::task::spawn_blocking(loopback::list_loopback_devices)
+        .await
+        .unwrap_or_default();
+    json_with_security_headers(json!({ "devices": devices })).into_response()
+}
+
+async fn list_models(headers: HeaderMap) -> impl IntoResponse {
+    if let Err(err) = check_api_guard(&headers) {
+        return err.into_response();
+    }
+    match tokio::task::spawn_blocking(translate::discover_local_models).await {
+        Ok(models) => {
+            let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
+            json_with_security_headers(json!({ "models": ids })).into_response()
+        }
+        Err(_) => json_with_security_headers(json!({ "models": [] })).into_response(),
     }
 }
 
-async fn list_stt_models() -> impl IntoResponse {
-    let models = stt::list_stt_models();
+async fn list_stt_models(headers: HeaderMap) -> impl IntoResponse {
+    if let Err(err) = check_api_guard(&headers) {
+        return err.into_response();
+    }
+    let models = tokio::task::spawn_blocking(stt::list_stt_models)
+        .await
+        .unwrap_or_default();
     let active = stt::active_stt_model_name().await;
-    Json(json!({ "models": models, "active": active }))
+    json_with_security_headers(json!({ "models": models, "active": active })).into_response()
+}
+
+fn json_with_security_headers(val: serde_json::Value) -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+        Json(val),
+    )
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
@@ -60,6 +126,21 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+                ),
+            ),
         ],
         body,
     )
@@ -86,4 +167,23 @@ pub(crate) fn default_whisper_model() -> Option<PathBuf> {
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .find(|p| p.extension().and_then(|s| s.to_str()) == Some("bin"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_guard_blocks_dns_rebinding_hosts() {
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:3100"));
+        assert!(check_api_guard(&ok_headers).is_ok());
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::HOST, HeaderValue::from_static("evil.example.com:3100"));
+        assert_eq!(
+            check_api_guard(&bad_headers).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+    }
 }

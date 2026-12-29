@@ -12,14 +12,22 @@ class Pcm16Worklet extends AudioWorkletProcessor {
     const input = inputs[0];
     if (!input || !input[0] || input[0].length === 0) return true;
 
-    const ch = input[0];
+    const numCh = input.length;
+    const len = input[0].length;
     const ratio = sampleRate / this.targetRate;
 
-    while (this.srcPos < ch.length) {
+    const sampleAt = (idx) => {
+      if (numCh === 1) return input[0][idx];
+      let sum = 0;
+      for (let c = 0; c < numCh; c++) sum += input[c][idx] || 0;
+      return sum / numCh;
+    };
+
+    while (this.srcPos < len) {
       const idx = Math.floor(this.srcPos);
       const frac = this.srcPos - idx;
-      const s0 = ch[idx];
-      const s1 = idx + 1 < ch.length ? ch[idx + 1] : s0;
+      const s0 = sampleAt(idx);
+      const s1 = idx + 1 < len ? sampleAt(idx + 1) : s0;
       const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
       this.buffer[this.offset++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
 
@@ -31,7 +39,7 @@ class Pcm16Worklet extends AudioWorkletProcessor {
       this.srcPos += ratio;
     }
 
-    this.srcPos -= ch.length;
+    this.srcPos -= len;
     return true;
   }
 }

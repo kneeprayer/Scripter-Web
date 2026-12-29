@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
+use std::time::Duration;
+
+const WORKER_INIT_TIMEOUT_SECS: u64 = 120;
+const WORKER_REQ_TIMEOUT_SECS: u64 = 30;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -11,16 +15,25 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 const MLX_TRANSLATE_WORKER_PY: &str = r#"
-import json, sys, warnings
+import json, os, sys, warnings
 warnings.filterwarnings("ignore")
+
+# Isolate JSON protocol on duplicated stdout FD so stray library prints go to stderr
+_proto_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+sys.stdout = sys.stderr
+
+def emit(obj):
+    _proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _proto_out.flush()
+
 from mlx_lm import load, generate
 
 model_path = sys.argv[1]
 try:
     model, tok = load(model_path)
-    print(json.dumps({"ready": True}, ensure_ascii=False), flush=True)
+    emit({"ready": True})
 except Exception as exc:
-    print(json.dumps({"ready": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+    emit({"ready": False, "error": str(exc)})
     sys.exit(1)
 
 for raw in sys.stdin:
@@ -32,7 +45,7 @@ for raw in sys.stdin:
         text = (req.get("text") or "").strip()
         target = req.get("target") or "Korean"
         if not text:
-            print(json.dumps({"text": ""}, ensure_ascii=False), flush=True)
+            emit({"text": ""})
             continue
         system = (
             f"You are a real-time subtitle translator. Translate the user's speech into natural, concise {target}. "
@@ -52,9 +65,9 @@ for raw in sys.stdin:
                 msgs, tokenize=False, add_generation_prompt=True
             )
         out = generate(model, tok, prompt=prompt, max_tokens=160, verbose=False)
-        print(json.dumps({"text": (out or "").strip()}, ensure_ascii=False), flush=True)
+        emit({"text": (out or "").strip()})
     except Exception as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
+        emit({"error": str(exc)})
 "#;
 
 #[derive(Debug, Clone)]
@@ -91,10 +104,18 @@ pub fn discover_local_models() -> Vec<LocalLlmModel> {
                 continue;
             }
             let snaps = entry.path().join("snapshots");
-            if let Ok(mut snap_entries) = std::fs::read_dir(&snaps)
-                && let Some(Ok(snap)) = snap_entries.next()
-                && is_valid_mlx_lm_dir(&snap.path())
-            {
+            let chosen_snap = std::fs::read_to_string(entry.path().join("refs/main"))
+                .ok()
+                .map(|rev| snaps.join(rev.trim()))
+                .filter(|p| is_valid_mlx_lm_dir(p))
+                .or_else(|| {
+                    std::fs::read_dir(&snaps)
+                        .ok()?
+                        .flatten()
+                        .map(|e| e.path())
+                        .find(|p| is_valid_mlx_lm_dir(p))
+                });
+            if let Some(snap_path) = chosen_snap {
                 let short_id = dir_name
                     .rsplit("--")
                     .next()
@@ -103,7 +124,7 @@ pub fn discover_local_models() -> Vec<LocalLlmModel> {
                 if !out.iter().any(|m: &LocalLlmModel| m.id == short_id) {
                     out.push(LocalLlmModel {
                         id: short_id,
-                        path: snap.path(),
+                        path: snap_path,
                     });
                 }
             }
@@ -154,17 +175,15 @@ fn is_valid_mlx_lm_dir(dir: &Path) -> bool {
             }))
 }
 
-pub async fn list_models() -> Result<Vec<String>, String> {
-    Ok(discover_local_models().into_iter().map(|m| m.id).collect())
-}
-
 pub async fn pick_default_model() -> Option<String> {
     if let Ok(m) = std::env::var("SCRIPTER_LLM_MODEL")
         && !m.trim().is_empty()
     {
         return Some(m);
     }
-    let models = discover_local_models();
+    let models = tokio::task::spawn_blocking(discover_local_models)
+        .await
+        .unwrap_or_default();
     if let Some(gemma) = models
         .iter()
         .find(|m| m.id.to_ascii_lowercase().contains("gemma-3-12b"))
@@ -172,6 +191,13 @@ pub async fn pick_default_model() -> Option<String> {
         return Some(gemma.id.clone());
     }
     models.into_iter().next().map(|m| m.id)
+}
+
+pub async fn shutdown_worker() {
+    let mut guard = WORKER.lock().await;
+    if let Some(mut w) = guard.take() {
+        let _ = w._child.kill().await;
+    }
 }
 
 fn find_mlx_python() -> Result<(PathBuf, Vec<(String, String)>), String> {
@@ -212,14 +238,13 @@ fn find_mlx_python() -> Result<(PathBuf, Vec<(String, String)>), String> {
 
 fn resolve_model_path(model_id: &str) -> Result<(String, PathBuf), String> {
     let models = discover_local_models();
-    if !model_id.trim().is_empty() {
-        if let Some(found) = models.iter().find(|m| m.id == model_id) {
-            return Ok((found.id.clone(), found.path.clone()));
-        }
-        let as_path = PathBuf::from(model_id);
-        if as_path.is_dir() && is_valid_mlx_lm_dir(&as_path) {
-            return Ok((model_id.to_owned(), as_path));
-        }
+    let trimmed = model_id.trim();
+    // Strict whitelist: only allow models discovered in trusted local model directories.
+    // Never accept arbitrary client-supplied filesystem paths via WebSocket config.
+    if !trimmed.is_empty()
+        && let Some(found) = models.iter().find(|m| m.id == trimmed)
+    {
+        return Ok((found.id.clone(), found.path.clone()));
     }
     let fallback = models
         .into_iter()
@@ -247,14 +272,28 @@ async fn ensure_worker<'a>(
     guard: &'a mut Option<MlxWorker>,
     requested_model: &str,
 ) -> Result<&'a mut MlxWorker, String> {
-    let (model_id, model_path) = resolve_model_path(requested_model)?;
+    // Fast path: avoid scanning filesystem when requested model is already loaded
+    if !requested_model.trim().is_empty()
+        && let Some(w) = guard.as_ref()
+        && w.model_id == requested_model
+    {
+        return Ok(guard.as_mut().expect("checked Some"));
+    }
+
+    let req_owned = requested_model.to_owned();
+    let (model_id, model_path) =
+        tokio::task::spawn_blocking(move || resolve_model_path(&req_owned))
+            .await
+            .map_err(|e| format!("모델 경로 탐색 오류: {e}"))??;
     if let Some(w) = guard.as_ref()
         && w.model_id == model_id
     {
         return Ok(guard.as_mut().expect("checked Some"));
     }
 
-    *guard = None;
+    if let Some(mut old) = guard.take() {
+        let _ = old._child.kill().await;
+    }
 
     let (py, envs) = find_mlx_python()?;
     let mut cmd = Command::new(&py);
@@ -286,10 +325,13 @@ async fn ensure_worker<'a>(
     let mut reader = BufReader::new(stdout);
 
     let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("번역 모델 로딩 응답 실패: {e}"))?;
+    let n = tokio::time::timeout(
+        Duration::from_secs(WORKER_INIT_TIMEOUT_SECS),
+        reader.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| format!("번역 모델({model_id}) 로딩 타임아웃"))?
+    .map_err(|e| format!("번역 모델 로딩 응답 실패: {e}"))?;
     if n == 0 {
         return Err(format!("번역 모델({model_id}) 로딩 중 워커가 종료되었습니다"));
     }
@@ -371,20 +413,34 @@ pub async fn translate_text(text: &str, target_lang: &str, model: &str) -> Resul
     }
 
     let mut resp_line = String::new();
-    match worker.stdout.read_line(&mut resp_line).await {
-        Ok(0) => {
+    match tokio::time::timeout(
+        Duration::from_secs(WORKER_REQ_TIMEOUT_SECS),
+        worker.stdout.read_line(&mut resp_line),
+    )
+    .await
+    {
+        Err(_) => {
+            *guard = None;
+            return Err("로컬 번역 워커 응답 타임아웃".to_owned());
+        }
+        Ok(Ok(0)) => {
             *guard = None;
             return Err("로컬 번역 워커가 예기치 않게 종료되었습니다".to_owned());
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             *guard = None;
             return Err(format!("번역 응답 수신 실패: {e}"));
         }
-        Ok(_) => {}
+        Ok(Ok(_)) => {}
     }
 
-    let parsed: RespMsg = serde_json::from_str(&resp_line)
-        .map_err(|e| format!("번역 응답 파싱 실패: {e}"))?;
+    let parsed: RespMsg = match serde_json::from_str(&resp_line) {
+        Ok(p) => p,
+        Err(e) => {
+            *guard = None;
+            return Err(format!("번역 응답 파싱 실패: {e}"));
+        }
+    };
     if let Some(err) = parsed.error {
         return Err(format!("번역 오류: {err}"));
     }
@@ -395,10 +451,43 @@ fn strip_thinking(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(end) = s.find("</think>") {
         s = s[end + "</think>".len()..].trim();
+    } else if s.starts_with("<think>") {
+        // Truncated reasoning block with no closing tag: never leak raw CoT as subtitle
+        return String::new();
     }
     s.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_target_routes_by_script_and_lang() {
+        assert_eq!(resolve_auto_target("ko", "anything"), "ja");
+        assert_eq!(resolve_auto_target("ja", "anything"), "ko");
+        assert_eq!(resolve_auto_target("en", "anything"), "ko");
+        assert_eq!(resolve_auto_target("auto", "안녕하세요"), "ja");
+        assert_eq!(resolve_auto_target("auto", "こんにちは"), "ko");
+        assert_eq!(resolve_auto_target("auto", "Hello world"), "ko");
+    }
+
+    #[test]
+    fn strip_thinking_handles_complete_and_truncated_blocks() {
+        assert_eq!(strip_thinking("<think>plan</think>\n안녕\n하세요"), "안녕 하세요");
+        assert_eq!(strip_thinking("<think>unclosed reasoning..."), "");
+        assert_eq!(strip_thinking("  Hello\n  world  "), "Hello world");
+    }
+
+    #[test]
+    fn resolve_model_path_rejects_arbitrary_path_injection() {
+        // Even if /tmp exists, arbitrary filesystem paths must never be returned as-is
+        if let Ok((id, _)) = resolve_model_path("/tmp") {
+            assert_ne!(id, "/tmp");
+        }
+    }
 }

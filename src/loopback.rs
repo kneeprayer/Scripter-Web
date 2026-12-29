@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
@@ -192,7 +192,7 @@ pub enum LoopbackCapture {
 unsafe impl Send for LoopbackCapture {}
 
 impl LoopbackCapture {
-    pub fn start(loopback_device: &str, tx: Sender<Vec<u8>>) -> Result<Self, String> {
+    pub fn start(loopback_device: &str, tx: SyncSender<Vec<u8>>) -> Result<Self, String> {
         if let Some(uid) = loopback_device.strip_prefix("output:") {
             Ok(Self::ProcessTap {
                 _tap: ProcessTapCapture::start(Some(uid), tx)?,
@@ -229,13 +229,12 @@ pub fn mix_pcm_chunks(a: &[u8], b: &[u8]) -> Vec<u8> {
     out
 }
 
-fn start_cpal_input(device_name: &str, chunk_tx: Sender<Vec<u8>>) -> Result<Stream, String> {
+fn start_cpal_input(device_name: &str, chunk_tx: SyncSender<Vec<u8>>) -> Result<Stream, String> {
     let host = cpal::default_host();
     let device = host
         .input_devices()
         .ok()
         .and_then(|mut devs| devs.find(|d| d.name().ok().as_deref() == Some(device_name)))
-        .or_else(|| host.default_input_device())
         .ok_or_else(|| format!("루프백 입력 장치를 찾을 수 없습니다 ({device_name})"))?;
 
     let supported = device
@@ -243,8 +242,8 @@ fn start_cpal_input(device_name: &str, chunk_tx: Sender<Vec<u8>>) -> Result<Stre
         .map_err(|e| format!("오디오 설정 조회 실패: {e}"))?;
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
-    let channels = config.channels as usize;
-    let in_rate = config.sample_rate.0;
+    let channels = (config.channels as usize).max(1);
+    let in_rate = config.sample_rate.0.max(1);
 
     let mut resampler = LinearResampler::new(in_rate, TARGET_SAMPLE_RATE);
     let mut pending: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 2);
@@ -404,7 +403,7 @@ fn get_device_string_prop(dev_id: AudioObjectID, selector: u32) -> Option<String
 struct TapCallbackCtx {
     resampler: LinearResampler,
     pending: Vec<i16>,
-    tx: Sender<Vec<u8>>,
+    tx: SyncSender<Vec<u8>>,
 }
 
 unsafe extern "C" fn tap_io_proc(
@@ -420,12 +419,14 @@ unsafe extern "C" fn tap_io_proc(
         return 0;
     }
     let ctx = unsafe { &mut *(in_client_data as *mut TapCallbackCtx) };
-    let list = unsafe { &*in_input_data };
-    let num_bufs = list.m_number_buffers as usize;
+    // Read m_number_buffers and m_buffers directly from the raw pointer to preserve
+    // multi-element provenance across flexible-array AudioBufferList without creating `&AudioBufferList`.
+    let num_bufs = unsafe { ptr::addr_of!((*in_input_data).m_number_buffers).read() } as usize;
     if num_bufs == 0 {
         return 0;
     }
-    let bufs = unsafe { std::slice::from_raw_parts(list.m_buffers.as_ptr(), num_bufs) };
+    let bufs_ptr = unsafe { ptr::addr_of!((*in_input_data).m_buffers).cast::<AudioBuffer>() };
+    let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, num_bufs) };
 
     if num_bufs == 1 {
         let buf = &bufs[0];
@@ -445,18 +446,26 @@ unsafe extern "C" fn tap_io_proc(
             return 0;
         }
         let frames = first.m_data_byte_size as usize / std::mem::size_of::<f32>();
-        let chan_slices: Vec<&[f32]> = bufs
-            .iter()
-            .filter(|b| !b.m_data.is_null() && b.m_data_byte_size >= first.m_data_byte_size)
-            .map(|b| unsafe { std::slice::from_raw_parts(b.m_data as *const f32, frames) })
-            .collect();
-        if chan_slices.is_empty() {
+        let mut chan_slices: [&[f32]; 16] = [&[]; 16];
+        let mut ch_len = 0usize;
+        for b in bufs {
+            if ch_len >= chan_slices.len() {
+                break;
+            }
+            if !b.m_data.is_null() && b.m_data_byte_size >= first.m_data_byte_size {
+                chan_slices[ch_len] =
+                    unsafe { std::slice::from_raw_parts(b.m_data as *const f32, frames) };
+                ch_len += 1;
+            }
+        }
+        if ch_len == 0 {
             return 0;
         }
-        let ch_count = chan_slices.len() as f32;
+        let active = &chan_slices[..ch_len];
+        let ch_count = ch_len as f32;
         let mono = (0..frames).map(|i| {
             let mut sum = 0.0f32;
-            for s in &chan_slices {
+            for s in active {
                 sum += s[i];
             }
             sum / ch_count
@@ -476,7 +485,7 @@ pub struct ProcessTapCapture {
 unsafe impl Send for ProcessTapCapture {}
 
 impl ProcessTapCapture {
-    pub fn start(output_device_uid: Option<&str>, chunk_tx: Sender<Vec<u8>>) -> Result<Self, String> {
+    pub fn start(output_device_uid: Option<&str>, chunk_tx: SyncSender<Vec<u8>>) -> Result<Self, String> {
         let tap_cls = AnyClass::get(c"CATapDescription").ok_or_else(|| {
             "이 macOS 버전에서는 CoreAudio Process Tap(macOS 14.2+)을 사용할 수 없습니다".to_owned()
         })?;
@@ -672,7 +681,7 @@ fn push_mono_samples(
     mono: impl Iterator<Item = f32>,
     resampler: &mut LinearResampler,
     pending: &mut Vec<i16>,
-    tx: &Sender<Vec<u8>>,
+    tx: &SyncSender<Vec<u8>>,
 ) {
     resampler.process(mono, |s| {
         let i = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -683,7 +692,8 @@ fn push_mono_samples(
         for s in pending.drain(..CHUNK_SAMPLES) {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        let _ = tx.send(bytes);
+        // Non-blocking send: drop chunk on backpressure rather than stalling CoreAudio RT thread
+        let _ = tx.try_send(bytes);
     }
 }
 
@@ -697,7 +707,7 @@ struct LinearResampler {
 impl LinearResampler {
     fn new(in_rate: u32, out_rate: u32) -> Self {
         Self {
-            ratio: f64::from(in_rate) / f64::from(out_rate.max(1)),
+            ratio: f64::from(in_rate.max(1)) / f64::from(out_rate.max(1)),
             phase: 0.0,
             prev: 0.0,
             has_prev: false,
@@ -721,5 +731,42 @@ impl LinearResampler {
             self.phase -= 1.0;
             self.prev = cur;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_downsamples_48k_to_16k_and_guards_zero_rate() {
+        let mut rs = LinearResampler::new(48_000, 16_000);
+        let input: Vec<f32> = (0..480).map(|i| (i as f32 / 480.0).sin()).collect();
+        let mut out = Vec::new();
+        rs.process(input.into_iter(), |s| out.push(s));
+        assert!((158..=162).contains(&out.len()), "got {} samples", out.len());
+
+        // Zero sample rate must not infinite-loop
+        let mut zero_rs = LinearResampler::new(0, 16_000);
+        let mut out2 = Vec::new();
+        zero_rs.process([0.1, 0.2, 0.3].into_iter(), |s| out2.push(s));
+        assert!(!out2.is_empty());
+    }
+
+    #[test]
+    fn mixes_pcm_chunks_with_saturation() {
+        let a: Vec<u8> = [20_000i16, -20_000i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let b: Vec<u8> = [20_000i16, -20_000i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mixed = mix_pcm_chunks(&a, &b);
+        let s0 = i16::from_le_bytes([mixed[0], mixed[1]]);
+        let s1 = i16::from_le_bytes([mixed[2], mixed[3]]);
+        assert_eq!(s0, i16::MAX);
+        assert_eq!(s1, i16::MIN);
     }
 }

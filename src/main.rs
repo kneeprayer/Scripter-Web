@@ -35,6 +35,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, scripter_web::router())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    scripter_web::shutdown().await;
     Ok(())
 }
 

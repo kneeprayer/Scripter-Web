@@ -338,19 +338,21 @@ input[type="color"] {
 /* Layout Edit Banner */
 #edit-banner {
   position: fixed;
-  top: 72px;
+  top: 84px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
   z-index: 35;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  gap: 10px;
-  padding: 9px 16px;
+  gap: 8px;
+  padding: 9px 14px;
   border-radius: 10px;
   background: rgba(15, 23, 42, 0.94);
   border: 1px solid rgba(59, 130, 246, 0.65);
   font-size: 13px;
-  white-space: nowrap;
 }
 
 #edit-banner[hidden] {

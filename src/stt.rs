@@ -3,12 +3,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -23,25 +24,41 @@ use crate::{default_whisper_model, whisper_models_dir};
 const SAMPLE_RATE: u32 = 16_000;
 const BYTES_PER_SAMPLE: usize = 2;
 
-const VAD_RMS_THRESHOLD: f32 = 0.005;
+const VAD_MIN_RMS_THRESHOLD: f32 = 0.014;
+const VAD_PEAK_MIN_RMS: f32 = 0.018;
+const VAD_MIN_VOICED_CHUNKS: u32 = 2;
 const PRE_ROLL_CHUNKS: usize = 3; // ~300ms
 const SILENCE_HANGOVER_MS: u64 = 600;
 const MIN_UTTERANCE_MS: u64 = 350;
 const MAX_UTTERANCE_MS: u64 = 18_000;
 const INTERIM_INTERVAL_MS: u64 = 750;
+const WORKER_INIT_TIMEOUT_SECS: u64 = 120;
+const WORKER_REQ_TIMEOUT_SECS: u64 = 30;
+const MAX_WS_SESSIONS: usize = 4;
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_STR_LEN: usize = 256;
 pub const PARAKEET_MODEL_ID: &str = "parakeet-tdt-0.6b-v2";
 
 const PARAKEET_PIPE_PY: &str = r#"
 import json, os, sys, warnings
 warnings.filterwarnings("ignore")
+
+# Isolate JSON protocol on duplicated stdout FD so stray library prints go to stderr
+_proto_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+sys.stdout = sys.stderr
+
+def emit(obj):
+    _proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _proto_out.flush()
+
 from parakeet_mlx import from_pretrained
 
 repo = os.environ.get("SCRIPTER_PARAKEET_REPO", "mlx-community/parakeet-tdt-0.6b-v2")
 try:
     model = from_pretrained(repo)
-    print(json.dumps({"ready": True}, ensure_ascii=False), flush=True)
+    emit({"ready": True})
 except Exception as exc:
-    print(json.dumps({"ready": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+    emit({"ready": False, "error": str(exc)})
     sys.exit(1)
 
 for raw in sys.stdin:
@@ -52,18 +69,45 @@ for raw in sys.stdin:
         req = json.loads(raw)
         wav = req.get("wav") or ""
         if not wav or not os.path.exists(wav):
-            print(json.dumps({"text": ""}, ensure_ascii=False), flush=True)
+            emit({"text": ""})
             continue
         res = model.transcribe(wav)
         raw_text = getattr(res, "text", None)
         if raw_text is None:
             raw_text = "" if res is None else str(res)
-        print(json.dumps({"text": str(raw_text).strip()}, ensure_ascii=False), flush=True)
+        emit({"text": str(raw_text).strip()})
     except Exception as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
+        emit({"error": str(exc)})
 "#;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_WS_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct WsSessionGuard;
+
+impl WsSessionGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_WS_SESSIONS.load(Ordering::SeqCst);
+        while cur < MAX_WS_SESSIONS {
+            match ACTIVE_WS_SESSIONS.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for WsSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_WS_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct WhisperHolder {
     model_name: String,
@@ -149,14 +193,10 @@ pub fn list_stt_models() -> Vec<Value> {
         .map(|name| {
             let lower = name.to_ascii_lowercase();
             let en_only = lower.contains("distil") || lower.contains(".en");
-            let label = if en_only {
-                format!("{name} (영어 전용 · 내장 Metal)")
-            } else {
-                format!("{name} (내장 Metal)")
-            };
             json!({
                 "id": name,
-                "label": label,
+                "label": name,
+                "backend": "whisper",
                 "english_only": en_only,
             })
         })
@@ -165,11 +205,19 @@ pub fn list_stt_models() -> Vec<Value> {
     if parakeet_python_path().is_some() {
         out.push(json!({
             "id": PARAKEET_MODEL_ID,
-            "label": "Parakeet-TDT-0.6B-v2 (영어 전용 · 직접 MLX)",
+            "label": "Parakeet-TDT-0.6B-v2",
+            "backend": "parakeet",
             "english_only": true,
         }));
     }
     out
+}
+
+pub async fn shutdown_workers() {
+    if let Some(mut pipe) = PARAKEET_PIPE.lock().await.take() {
+        let _ = pipe._child.kill().await;
+    }
+    let _ = WHISPER_HOLDER.lock().await.take();
 }
 
 pub async fn active_stt_model_name() -> String {
@@ -204,8 +252,53 @@ fn resolve_whisper_model_path(requested: &str) -> Result<(String, PathBuf), Stri
     Ok((name, p))
 }
 
-pub async fn ws(upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(handle_socket)
+pub fn is_allowed_host(host_header: &str) -> bool {
+    let h = host_header.trim();
+    let host = if let Some(bracketed) = h.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    is_allowed_host(host_port)
+}
+
+pub async fn ws(headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    // Prevent DNS rebinding: validate Host header is strictly loopback
+    if let Some(host) = headers.get(axum::http::header::HOST) {
+        let ok = host.to_str().ok().is_some_and(is_allowed_host);
+        if !ok {
+            return (StatusCode::FORBIDDEN, "Forbidden Host header").into_response();
+        }
+    }
+    // Prevent Cross-Site WebSocket Hijacking (CSWSH): reject non-local Origin headers
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let allowed = origin.to_str().ok().is_some_and(is_allowed_origin);
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "Forbidden WebSocket origin").into_response();
+        }
+    }
+    let Some(session_guard) = WsSessionGuard::try_acquire() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many active WebSocket sessions").into_response();
+    };
+    upgrade
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _guard = session_guard;
+            handle_socket(socket).await;
+        })
 }
 
 async fn ensure_backend(requested_model: &str, stt_lang: &str) -> Result<SttBackend, String> {
@@ -220,7 +313,8 @@ async fn ensure_backend(requested_model: &str, stt_lang: &str) -> Result<SttBack
     };
 
     if effective == PARAKEET_MODEL_ID && stt_lang == "en" {
-        ensure_parakeet_pipe().await?;
+        let mut guard = PARAKEET_PIPE.lock().await;
+        ensure_parakeet_pipe_locked(&mut guard).await?;
         return Ok(SttBackend::Parakeet);
     }
     let whisper_req = if effective == PARAKEET_MODEL_ID {
@@ -273,10 +367,11 @@ struct PipeResp {
     error: Option<String>,
 }
 
-async fn ensure_parakeet_pipe() -> Result<(), String> {
-    let mut guard = PARAKEET_PIPE.lock().await;
+async fn ensure_parakeet_pipe_locked<'a>(
+    guard: &'a mut Option<ParakeetPipe>,
+) -> Result<&'a mut ParakeetPipe, String> {
     if guard.is_some() {
-        return Ok(());
+        return Ok(guard.as_mut().expect("checked Some"));
     }
     let py = parakeet_python_path()
         .ok_or_else(|| "Parakeet Python 환경(parakeet-venv)을 찾을 수 없습니다".to_owned())?;
@@ -301,10 +396,13 @@ async fn ensure_parakeet_pipe() -> Result<(), String> {
     let mut reader = BufReader::new(stdout);
 
     let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("Parakeet 초기화 응답 실패: {e}"))?;
+    let n = tokio::time::timeout(
+        Duration::from_secs(WORKER_INIT_TIMEOUT_SECS),
+        reader.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| "Parakeet 워커 초기화 타임아웃".to_owned())?
+    .map_err(|e| format!("Parakeet 초기화 응답 실패: {e}"))?;
     if n == 0 {
         return Err("Parakeet 워커가 초기화 중 종료되었습니다".to_owned());
     }
@@ -322,7 +420,7 @@ async fn ensure_parakeet_pipe() -> Result<(), String> {
         stdin,
         stdout: reader,
     });
-    Ok(())
+    Ok(guard.as_mut().expect("just inserted"))
 }
 
 fn sanitize_lang(lang: &str) -> String {
@@ -339,15 +437,42 @@ fn sanitize_audio_source(src: &str) -> String {
     }
 }
 
+fn sanitize_config_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CONFIG_STR_LEN
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 struct VadState {
     pre_roll: VecDeque<Vec<u8>>,
     utterance: Vec<u8>,
     in_speech: bool,
-    last_voice_at: Instant,
-    last_interim_at: Instant,
+    noise_floor: f32,
+    utterance_peak_rms: f32,
+    utterance_voiced_chunks: u32,
+    silence_ms: u64,
+    since_interim_ms: u64,
     chunks: u64,
     seq: u64,
     interim_busy: Arc<AtomicBool>,
+}
+
+enum VadEvent {
+    Level { rms: f32, speaking: bool },
+    Speaking { speaking: bool, rms: f32 },
+    Emit {
+        pcm: Vec<u8>,
+        seq: u64,
+        is_final: bool,
+        peak_rms: f32,
+        noise_floor: f32,
+        busy_guard: Option<Arc<AtomicBool>>,
+    },
 }
 
 impl VadState {
@@ -356,12 +481,119 @@ impl VadState {
             pre_roll: VecDeque::with_capacity(PRE_ROLL_CHUNKS + 1),
             utterance: Vec::new(),
             in_speech: false,
-            last_voice_at: Instant::now(),
-            last_interim_at: Instant::now(),
+            noise_floor: 0.004,
+            utterance_peak_rms: 0.0,
+            utterance_voiced_chunks: 0,
+            silence_ms: 0,
+            since_interim_ms: 0,
             chunks: 0,
             seq: 0,
             interim_busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn effective_threshold(&self) -> f32 {
+        (self.noise_floor * 3.0).max(VAD_MIN_RMS_THRESHOLD)
+    }
+
+    /// Pure sample-clock VAD step: deterministic and unit-testable without wall-clock drift.
+    fn push_chunk(&mut self, bytes: &[u8], has_backend: bool) -> Vec<VadEvent> {
+        let mut events = Vec::new();
+        self.chunks += 1;
+        let chunk_ms = pcm_duration_ms(bytes.len()).max(1);
+        let rms = pcm_rms(bytes);
+        let thr = self.effective_threshold();
+
+        if self.chunks % 2 == 0 {
+            events.push(VadEvent::Level {
+                rms,
+                speaking: self.in_speech,
+            });
+        }
+
+        if rms >= thr {
+            if !self.in_speech {
+                self.in_speech = true;
+                self.utterance_peak_rms = rms;
+                self.utterance_voiced_chunks = 1;
+                self.silence_ms = 0;
+                self.since_interim_ms = 0;
+                for prev in self.pre_roll.drain(..) {
+                    self.utterance.extend_from_slice(&prev);
+                }
+                events.push(VadEvent::Speaking {
+                    speaking: true,
+                    rms,
+                });
+            } else {
+                self.utterance_peak_rms = self.utterance_peak_rms.max(rms);
+                self.utterance_voiced_chunks = self.utterance_voiced_chunks.saturating_add(1);
+                self.silence_ms = 0;
+                self.since_interim_ms = self.since_interim_ms.saturating_add(chunk_ms);
+            }
+            self.utterance.extend_from_slice(bytes);
+        } else if self.in_speech {
+            self.utterance.extend_from_slice(bytes);
+            self.silence_ms = self.silence_ms.saturating_add(chunk_ms);
+            self.since_interim_ms = self.since_interim_ms.saturating_add(chunk_ms);
+        } else {
+            // Slowly track ambient floor while silent so mic hum doesn't trigger Whisper hallucinations
+            self.noise_floor = (self.noise_floor * 0.94 + rms * 0.06).clamp(0.001, 0.03);
+            if self.pre_roll.len() >= PRE_ROLL_CHUNKS {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(bytes.to_vec());
+        }
+
+        if self.in_speech {
+            let utt_ms = pcm_duration_ms(self.utterance.len());
+            let peak_thr = (self.noise_floor * 3.5).max(VAD_PEAK_MIN_RMS);
+            let has_real_voice = self.utterance_voiced_chunks >= VAD_MIN_VOICED_CHUNKS
+                && self.utterance_peak_rms >= peak_thr;
+
+            if self.silence_ms >= SILENCE_HANGOVER_MS || utt_ms >= MAX_UTTERANCE_MS {
+                self.in_speech = false;
+                events.push(VadEvent::Speaking {
+                    speaking: false,
+                    rms,
+                });
+                let pcm = std::mem::take(&mut self.utterance);
+                let peak_rms = self.utterance_peak_rms;
+                let floor = self.noise_floor;
+                self.utterance_peak_rms = 0.0;
+                self.utterance_voiced_chunks = 0;
+                self.silence_ms = 0;
+                self.since_interim_ms = 0;
+                if has_backend && has_real_voice && pcm_duration_ms(pcm.len()) >= MIN_UTTERANCE_MS {
+                    self.seq += 1;
+                    events.push(VadEvent::Emit {
+                        pcm,
+                        seq: self.seq,
+                        is_final: true,
+                        peak_rms,
+                        noise_floor: floor,
+                        busy_guard: None,
+                    });
+                }
+            } else if has_backend
+                && has_real_voice
+                && self.since_interim_ms >= INTERIM_INTERVAL_MS
+                && utt_ms >= MIN_UTTERANCE_MS
+                && !self.interim_busy.swap(true, Ordering::SeqCst)
+            {
+                self.since_interim_ms = 0;
+                self.seq += 1;
+                events.push(VadEvent::Emit {
+                    pcm: self.utterance.clone(),
+                    seq: self.seq,
+                    is_final: false,
+                    peak_rms: self.utterance_peak_rms,
+                    noise_floor: self.noise_floor,
+                    busy_guard: Some(Arc::clone(&self.interim_busy)),
+                });
+            }
+        }
+        events
     }
 }
 
@@ -373,82 +605,51 @@ async fn process_pcm_chunk(
     socket: &mut WebSocket,
     tx: &tokio::sync::mpsc::Sender<String>,
 ) {
-    vad.chunks += 1;
-    let rms = pcm_rms(bytes);
-    let now = Instant::now();
-
-    if vad.chunks % 2 == 0 {
-        let _ = socket
-            .send(Message::Text(
-                json!({ "type": "level", "rms": rms, "speaking": vad.in_speech })
-                    .to_string()
-                    .into(),
-            ))
-            .await;
-    }
-
-    if rms >= VAD_RMS_THRESHOLD {
-        if !vad.in_speech {
-            vad.in_speech = true;
-            vad.last_interim_at = now;
-            for prev in vad.pre_roll.drain(..) {
-                vad.utterance.extend_from_slice(&prev);
+    let events = vad.push_chunk(bytes, backend.is_some());
+    for ev in events {
+        match ev {
+            VadEvent::Level { rms, speaking } => {
+                let _ = socket
+                    .send(Message::Text(
+                        json!({ "type": "level", "rms": rms, "speaking": speaking })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
             }
-            let _ = socket
-                .send(Message::Text(
-                    json!({ "type": "vad", "speaking": true, "rms": rms })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-        }
-        vad.last_voice_at = now;
-        vad.utterance.extend_from_slice(bytes);
-    } else if vad.in_speech {
-        vad.utterance.extend_from_slice(bytes);
-    } else {
-        if vad.pre_roll.len() >= PRE_ROLL_CHUNKS {
-            vad.pre_roll.pop_front();
-        }
-        vad.pre_roll.push_back(bytes.to_vec());
-    }
-
-    if vad.in_speech {
-        let utt_ms = pcm_duration_ms(vad.utterance.len());
-        let silence_ms = now.duration_since(vad.last_voice_at).as_millis() as u64;
-
-        if silence_ms >= SILENCE_HANGOVER_MS || utt_ms >= MAX_UTTERANCE_MS {
-            vad.in_speech = false;
-            let _ = socket
-                .send(Message::Text(
-                    json!({ "type": "vad", "speaking": false, "rms": rms })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            let pcm = std::mem::take(&mut vad.utterance);
-            if pcm_duration_ms(pcm.len()) >= MIN_UTTERANCE_MS
-                && let Some(b) = backend.clone()
-            {
-                vad.seq += 1;
-                spawn_stt_and_translate(b, pcm, cfg.clone(), vad.seq, true, tx.clone(), None);
+            VadEvent::Speaking { speaking, rms } => {
+                let _ = socket
+                    .send(Message::Text(
+                        json!({ "type": "vad", "speaking": speaking, "rms": rms })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
             }
-        } else if now.duration_since(vad.last_interim_at).as_millis() as u64 >= INTERIM_INTERVAL_MS
-            && utt_ms >= MIN_UTTERANCE_MS
-            && !vad.interim_busy.swap(true, Ordering::SeqCst)
-            && let Some(b) = backend.clone()
-        {
-            vad.last_interim_at = now;
-            vad.seq += 1;
-            spawn_stt_and_translate(
-                b,
-                vad.utterance.clone(),
-                cfg.clone(),
-                vad.seq,
-                false,
-                tx.clone(),
-                Some(Arc::clone(&vad.interim_busy)),
-            );
+            VadEvent::Emit {
+                pcm,
+                seq,
+                is_final,
+                peak_rms,
+                noise_floor,
+                busy_guard,
+            } => {
+                if let Some(b) = backend.clone() {
+                    spawn_stt_and_translate(
+                        b,
+                        pcm,
+                        cfg.clone(),
+                        seq,
+                        is_final,
+                        peak_rms,
+                        noise_floor,
+                        tx.clone(),
+                        busy_guard,
+                    );
+                } else if let Some(guard) = busy_guard {
+                    guard.store(false, Ordering::SeqCst);
+                }
+            }
         }
     }
 }
@@ -495,7 +696,9 @@ async fn handle_socket(mut socket: WebSocket) {
 
     let mut loopback_cap: Option<LoopbackCapture> = None;
     let mut loopback_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
+    let mut loopback_initialized = false;
     let mut latest_browser_mic: VecDeque<Vec<u8>> = VecDeque::with_capacity(8);
+    let mut idle_lb_ticks: u32 = 0;
     let mut lb_tick = tokio::time::interval(Duration::from_millis(25));
 
     loop {
@@ -506,11 +709,14 @@ async fn handle_socket(mut socket: WebSocket) {
                 }
             }
             _ = lb_tick.tick() => {
+                let mut drained = Vec::new();
                 if let Some(ref lrx) = loopback_rx {
-                    let mut drained = Vec::new();
                     while let Ok(chunk) = lrx.try_recv() {
                         drained.push(chunk);
                     }
+                }
+                if !drained.is_empty() {
+                    idle_lb_ticks = 0;
                     for lb_chunk in drained {
                         let effective = if cfg.audio_source == "both"
                             && let Some(mic_chunk) = latest_browser_mic.pop_front()
@@ -520,6 +726,14 @@ async fn handle_socket(mut socket: WebSocket) {
                             lb_chunk
                         };
                         process_pcm_chunk(&effective, &mut vad, &backend, &cfg, &mut socket, &tx).await;
+                    }
+                } else if cfg.audio_source == "both" && !latest_browser_mic.is_empty() {
+                    // Fallback flush if loopback yields no frames for >= 150ms so browser mic never stalls
+                    idle_lb_ticks = idle_lb_ticks.saturating_add(1);
+                    if idle_lb_ticks >= 6 {
+                        while let Some(mic_chunk) = latest_browser_mic.pop_front() {
+                            process_pcm_chunk(&mic_chunk, &mut vad, &backend, &cfg, &mut socket, &tx).await;
+                        }
                     }
                 }
             }
@@ -553,9 +767,9 @@ async fn handle_socket(mut socket: WebSocket) {
                                     loopback_device,
                                 } => {
                                     if let Some(m) = model
-                                        && !m.trim().is_empty()
+                                        && let Some(clean_m) = sanitize_config_token(&m)
                                     {
-                                        cfg.model = m;
+                                        cfg.model = clean_m;
                                     }
                                     let mut needs_backend_refresh = false;
                                     if let Some(l) = stt_lang {
@@ -566,10 +780,10 @@ async fn handle_socket(mut socket: WebSocket) {
                                         }
                                     }
                                     if let Some(sm) = stt_model
-                                        && !sm.trim().is_empty()
-                                        && sm != cfg.stt_model
+                                        && let Some(clean_sm) = sanitize_config_token(&sm)
+                                        && clean_sm != cfg.stt_model
                                     {
-                                        cfg.stt_model = sm;
+                                        cfg.stt_model = clean_sm;
                                         needs_backend_refresh = true;
                                     }
                                     if needs_backend_refresh {
@@ -581,6 +795,11 @@ async fn handle_socket(mut socket: WebSocket) {
                                                     .await;
                                             }
                                         }
+                                        // Discard stale audio buffered during backend initialization
+                                        if let Some(ref lrx) = loopback_rx {
+                                            while lrx.try_recv().is_ok() {}
+                                        }
+                                        latest_browser_mic.clear();
                                     }
                                     if let Some(t) = target_lang {
                                         cfg.target_lang = sanitize_lang(&t);
@@ -589,7 +808,7 @@ async fn handle_socket(mut socket: WebSocket) {
                                         cfg.translate_enabled = en;
                                     }
 
-                                    let mut needs_lb_sync = loopback_cap.is_none()
+                                    let mut needs_lb_sync = !loopback_initialized
                                         && (cfg.audio_source == "loopback" || cfg.audio_source == "both");
                                     if let Some(src) = audio_source {
                                         let next_src = sanitize_audio_source(&src);
@@ -599,11 +818,8 @@ async fn handle_socket(mut socket: WebSocket) {
                                         }
                                     }
                                     if let Some(dev) = loopback_device {
-                                        let next_dev = if dev.trim().is_empty() {
-                                            "system".to_owned()
-                                        } else {
-                                            dev.trim().to_owned()
-                                        };
+                                        let next_dev = sanitize_config_token(&dev)
+                                            .unwrap_or_else(|| "system".to_owned());
                                         if next_dev != cfg.loopback_device {
                                             cfg.loopback_device = next_dev;
                                             needs_lb_sync = true;
@@ -611,19 +827,32 @@ async fn handle_socket(mut socket: WebSocket) {
                                     }
 
                                     if needs_lb_sync {
-                                        loopback_cap.take();
+                                        loopback_initialized = true;
+                                        if let Some(old) = loopback_cap.take() {
+                                            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                                        }
                                         loopback_rx.take();
                                         latest_browser_mic.clear();
                                         if cfg.audio_source == "loopback" || cfg.audio_source == "both" {
-                                            let (ltx, lrx) = mpsc::channel();
-                                            match LoopbackCapture::start(&cfg.loopback_device, ltx) {
-                                                Ok(cap) => {
+                                            let (ltx, lrx) = mpsc::sync_channel(64);
+                                            let dev_owned = cfg.loopback_device.clone();
+                                            let started = tokio::task::spawn_blocking(move || {
+                                                LoopbackCapture::start(&dev_owned, ltx)
+                                            })
+                                            .await;
+                                            match started {
+                                                Ok(Ok(cap)) => {
                                                     loopback_cap = Some(cap);
                                                     loopback_rx = Some(lrx);
                                                 }
-                                                Err(err) => {
+                                                Ok(Err(err)) => {
                                                     let _ = socket
                                                         .send(Message::Text(json!({ "type": "error", "message": err }).to_string().into()))
+                                                        .await;
+                                                }
+                                                Err(err) => {
+                                                    let _ = socket
+                                                        .send(Message::Text(json!({ "type": "error", "message": format!("루프백 시작 오류: {err}") }).to_string().into()))
                                                         .await;
                                                 }
                                             }
@@ -633,11 +862,25 @@ async fn handle_socket(mut socket: WebSocket) {
                                 Control::Flush => {
                                     vad.in_speech = false;
                                     let pcm = std::mem::take(&mut vad.utterance);
+                                    let peak_rms = vad.utterance_peak_rms;
+                                    let floor = vad.noise_floor;
+                                    vad.utterance_peak_rms = 0.0;
+                                    vad.utterance_voiced_chunks = 0;
                                     if pcm_duration_ms(pcm.len()) >= MIN_UTTERANCE_MS
                                         && let Some(b) = backend.clone()
                                     {
                                         vad.seq += 1;
-                                        spawn_stt_and_translate(b, pcm, cfg.clone(), vad.seq, true, tx.clone(), None);
+                                        spawn_stt_and_translate(
+                                            b,
+                                            pcm,
+                                            cfg.clone(),
+                                            vad.seq,
+                                            true,
+                                            peak_rms,
+                                            floor,
+                                            tx.clone(),
+                                            None,
+                                        );
                                     }
                                 }
                             }
@@ -649,20 +892,25 @@ async fn handle_socket(mut socket: WebSocket) {
             }
         }
     }
-    drop(loopback_cap);
+    if let Some(old) = loopback_cap.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stt_and_translate(
     backend: SttBackend,
     pcm: Vec<u8>,
     cfg: SessionConfig,
     seq: u64,
     is_final: bool,
+    peak_rms: f32,
+    noise_floor: f32,
     tx: tokio::sync::mpsc::Sender<String>,
     busy_guard: Option<Arc<AtomicBool>>,
 ) {
     tokio::spawn(async move {
-        match transcribe(&backend, &pcm, &cfg.stt_lang).await {
+        match transcribe(&backend, &pcm, &cfg.stt_lang, peak_rms, noise_floor).await {
             Ok(src) if !src.is_empty() => {
                 let effective_target = if cfg.target_lang == "auto" {
                     resolve_auto_target(&cfg.stt_lang, &src)
@@ -706,6 +954,22 @@ fn spawn_stt_and_translate(
                         }
                         Err(err) => {
                             eprintln!("scripter-web translate error: {err}");
+                            // Always complete pending final so source caption is never lost
+                            if is_final {
+                                let _ = tx
+                                    .send(
+                                        json!({
+                                            "type": "subtitle",
+                                            "seq": seq,
+                                            "is_final": true,
+                                            "src": src,
+                                            "dst": "",
+                                            "dst_pending": false,
+                                        })
+                                        .to_string(),
+                                    )
+                                    .await;
+                            }
                             let _ = tx
                                 .send(json!({ "type": "warn", "message": err }).to_string())
                                 .await;
@@ -727,7 +991,13 @@ fn spawn_stt_and_translate(
     });
 }
 
-async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<String, String> {
+async fn transcribe(
+    backend: &SttBackend,
+    pcm: &[u8],
+    lang: &str,
+    peak_rms: f32,
+    noise_floor: f32,
+) -> Result<String, String> {
     match backend {
         SttBackend::Whisper(ctx) => {
             let ctx = Arc::clone(ctx);
@@ -748,6 +1018,11 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                 params.set_translate(false);
                 params.set_temperature(0.0);
                 params.set_no_context(true);
+                params.set_suppress_blank(true);
+                params.set_suppress_nst(true);
+                params.set_no_speech_thold(0.6);
+                params.set_logprob_thold(-1.0);
+                params.set_entropy_thold(2.4);
                 params.set_print_special(false);
                 params.set_print_progress(false);
                 params.set_print_realtime(false);
@@ -763,12 +1038,22 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                     .map_err(|e| format!("Whisper 추론 실패: {e}"))?;
 
                 let mut text = String::new();
+                let mut max_no_speech: f32 = 0.0;
                 for seg in state.as_iter() {
+                    let nsp = seg.no_speech_probability();
+                    if nsp >= 0.45 {
+                        continue;
+                    }
+                    max_no_speech = max_no_speech.max(nsp);
                     if let Ok(s) = seg.to_str() {
                         text.push_str(s);
                     }
                 }
-                Ok(clean_transcript(&text))
+                let cleaned = clean_transcript(&text);
+                if is_whisper_hallucination(&cleaned, max_no_speech, peak_rms, noise_floor) {
+                    return Ok(String::new());
+                }
+                Ok(cleaned)
             })
             .await
             .map_err(|e| format!("Whisper 태스크 오류: {e}"))?
@@ -781,50 +1066,125 @@ async fn transcribe(backend: &SttBackend, pcm: &[u8], lang: &str) -> Result<Stri
                 std::process::id(),
                 seq
             ));
-            tokio::fs::write(&tmp_path, wav)
-                .await
-                .map_err(|e| format!("임시 WAV 쓰기 실패: {e}"))?;
+            {
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    opts.mode(0o600);
+                }
+                let mut f = opts
+                    .open(&tmp_path)
+                    .await
+                    .map_err(|e| format!("임시 WAV 생성 실패: {e}"))?;
+                f.write_all(&wav)
+                    .await
+                    .map_err(|e| format!("임시 WAV 쓰기 실패: {e}"))?;
+            }
 
-            ensure_parakeet_pipe().await?;
-            let res = {
+            let res = async {
                 let mut guard = PARAKEET_PIPE.lock().await;
-                let pipe = guard
-                    .as_mut()
-                    .ok_or_else(|| "Parakeet 워커 미초기화".to_owned())?;
+                let pipe = ensure_parakeet_pipe_locked(&mut guard).await?;
                 let req = json!({ "wav": tmp_path.to_string_lossy() }).to_string();
                 if let Err(e) = pipe.stdin.write_all(format!("{req}\n").as_bytes()).await {
                     *guard = None;
-                    Err(format!("Parakeet 요청 전송 실패: {e}"))
-                } else if let Err(e) = pipe.stdin.flush().await {
+                    return Err(format!("Parakeet 요청 전송 실패: {e}"));
+                }
+                if let Err(e) = pipe.stdin.flush().await {
                     *guard = None;
-                    Err(format!("Parakeet 플러시 실패: {e}"))
-                } else {
-                    let mut line = String::new();
-                    match pipe.stdout.read_line(&mut line).await {
-                        Ok(0) => {
-                            *guard = None;
-                            Err("Parakeet 워커가 종료되었습니다".to_owned())
-                        }
-                        Err(e) => {
-                            *guard = None;
-                            Err(format!("Parakeet 응답 실패: {e}"))
-                        }
-                        Ok(_) => {
-                            let parsed: PipeResp = serde_json::from_str(&line)
-                                .map_err(|e| format!("Parakeet 응답 파싱 실패: {e}"))?;
+                    return Err(format!("Parakeet 플러시 실패: {e}"));
+                }
+                let mut line = String::new();
+                let read = tokio::time::timeout(
+                    Duration::from_secs(WORKER_REQ_TIMEOUT_SECS),
+                    pipe.stdout.read_line(&mut line),
+                )
+                .await;
+                match read {
+                    Err(_) => {
+                        *guard = None;
+                        Err("Parakeet 응답 타임아웃".to_owned())
+                    }
+                    Ok(Ok(0)) => {
+                        *guard = None;
+                        Err("Parakeet 워커가 종료되었습니다".to_owned())
+                    }
+                    Ok(Err(e)) => {
+                        *guard = None;
+                        Err(format!("Parakeet 응답 실패: {e}"))
+                    }
+                    Ok(Ok(_)) => match serde_json::from_str::<PipeResp>(&line) {
+                        Ok(parsed) => {
                             if let Some(err) = parsed.error {
                                 Err(format!("Parakeet 오류: {err}"))
                             } else {
                                 Ok(clean_transcript(&parsed.text.unwrap_or_default()))
                             }
                         }
-                    }
+                        Err(e) => {
+                            *guard = None;
+                            Err(format!("Parakeet 응답 파싱 실패: {e}"))
+                        }
+                    },
                 }
-            };
+            }
+            .await;
             let _ = tokio::fs::remove_file(&tmp_path).await;
             res
         }
     }
+}
+
+fn is_whisper_hallucination(text: &str, no_speech_prob: f32, peak_rms: f32, noise_floor: f32) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let norm = text
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !('\u{AC00}'..='\u{D7A3}').contains(&c) && !('\u{3040}'..='\u{30FF}').contains(&c))
+        .to_owned();
+    let snr = peak_rms / noise_floor.max(0.001);
+    let weak_signal = no_speech_prob >= 0.25 || snr < 6.0 || peak_rms < 0.04;
+    let always_phantom = matches!(
+        norm.as_str(),
+        "thanks for watching"
+            | "thank you for watching"
+            | "please subscribe"
+            | "subtitles by"
+            | "mbc 뉴스"
+            | "구독과 좋아요"
+            | "시청해주셔서 감사합니다"
+            | "ご視聴ありがとうございました"
+            | "字幕"
+    );
+    if always_phantom {
+        return true;
+    }
+    let weak_phantom = matches!(
+        norm.as_str(),
+        "thank you"
+            | "thanks"
+            | "thank you very much"
+            | "okay"
+            | "ok"
+            | "yeah"
+            | "yes"
+            | "bye"
+            | "you"
+            | "uh"
+            | "um"
+            | "hmm"
+            | "네"
+            | "예"
+            | "음"
+            | "아"
+            | "はい"
+            | "ええ"
+            | "うん"
+            | "ありがとうございます"
+    );
+    weak_phantom && weak_signal
 }
 
 fn clean_transcript(raw: &str) -> String {
@@ -879,5 +1239,79 @@ fn pcm_rms(bytes: &[u8]) -> f32 {
         0.0
     } else {
         (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pcm_chunk(amplitude: i16, samples: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples * 2);
+        for _ in 0..samples {
+            out.extend_from_slice(&amplitude.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn origin_check_allows_only_localhost() {
+        assert!(is_allowed_origin("http://127.0.0.1:3100"));
+        assert!(is_allowed_origin("http://localhost:3100"));
+        assert!(is_allowed_origin("http://[::1]:3100"));
+        assert!(!is_allowed_origin("https://evil.example.com"));
+        assert!(!is_allowed_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_origin("null"));
+    }
+
+    #[test]
+    fn cleans_artifacts_and_hallucinations() {
+        assert_eq!(clean_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_transcript("AlignedResult(text='hi')"), "");
+        assert_eq!(clean_transcript("  Hello world  "), "Hello world");
+        assert!(is_whisper_hallucination("Thank you.", 0.30, 0.02, 0.005));
+        assert!(is_whisper_hallucination("Okay.", 0.10, 0.02, 0.005));
+        assert!(!is_whisper_hallucination("Hello everyone", 0.05, 0.12, 0.005));
+    }
+
+    #[test]
+    fn vad_emits_final_after_speech_and_hangover_without_latching_busy() {
+        let mut vad = VadState::new();
+        let loud = make_pcm_chunk(6000, 1600); // 100ms loud
+        let quiet = make_pcm_chunk(10, 1600); // 100ms quiet
+
+        // Without backend, interim_busy must stay false
+        for _ in 0..10 {
+            let _ = vad.push_chunk(&loud, false);
+        }
+        assert!(!vad.interim_busy.load(Ordering::SeqCst));
+
+        // Fresh VAD with backend: 500ms voice + 700ms silence -> emits 1 final
+        let mut vad2 = VadState::new();
+        let mut finals = 0usize;
+        for _ in 0..5 {
+            for ev in vad2.push_chunk(&loud, true) {
+                if matches!(ev, VadEvent::Emit { is_final: true, .. }) {
+                    finals += 1;
+                }
+            }
+        }
+        for _ in 0..7 {
+            for ev in vad2.push_chunk(&quiet, true) {
+                if matches!(ev, VadEvent::Emit { is_final: true, .. }) {
+                    finals += 1;
+                }
+            }
+        }
+        assert_eq!(finals, 1);
+    }
+
+    #[test]
+    fn encode_wav_writes_valid_header_and_payload() {
+        let pcm = make_pcm_chunk(1000, 160);
+        let wav = encode_wav(&pcm, 16_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + pcm.len());
     }
 }
